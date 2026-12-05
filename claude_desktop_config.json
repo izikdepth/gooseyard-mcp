@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "gooseyard-gno": {
+      "command": "node",
+      "args": [
+        "/home/izik/Desktop/Gooseyard-Mcp/dist/src/index.js"
+      ],
+      "env": {
+        "GNO_RPC_URL": "https://rpc.onyx.testnets.gno.land:443",
+        "GNO_CHAIN_ID": "onyx-1"
+      }
+    }
+  }
+}

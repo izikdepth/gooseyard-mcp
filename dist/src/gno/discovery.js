@@ -1,5 +1,5 @@
-import { findCatalogAsset, loadCosmicBullCatalog, resolveRpcUrl, searchCatalogAssets } from '../config.js';
-import { qpaths, rpcStatus } from './rpc.js';
+import { findCatalogAsset, getConfig, loadCosmicBullCatalog, normalizeNetwork, searchCatalogAssets } from '../config.js';
+import { indexerListDeployers, indexerSearchPackages, indexerStats } from './indexer.js';
 function classifyKind(pkgPath) {
     return pkgPath.startsWith('gno.land/p/') ? 'package' : 'realm';
 }
@@ -12,9 +12,8 @@ function extractName(pkgPath) {
     return parts[parts.length - 1] ?? pkgPath;
 }
 export async function discoverContracts(options) {
-    const { network, rpcUrl } = resolveRpcUrl(options.network);
+    const network = normalizeNetwork(options.network);
     const query = String(options.query ?? '').trim().toLowerCase();
-    const tokens = query.split(/\s+/).filter(Boolean);
     const kind = options.kind ?? 'all';
     const sourceMode = options.source ?? 'all';
     const limit = Math.max(1, Math.min(options.limit ?? 20, 50));
@@ -26,108 +25,64 @@ export async function discoverContracts(options) {
             catalogByPath.set(asset.import_path, asset);
         }
     }
-    let livePaths = [];
-    let rpcAvailable = false;
-    let rpcError;
-    if (sourceMode !== 'catalog') {
+    const resultsByPath = new Map();
+    let indexerAvailable;
+    let indexerError;
+    const shouldQueryIndexer = network === 'gnoland-1' && (sourceMode === 'indexer' || (sourceMode === 'all' && Boolean(getConfig().indexerUrl)));
+    if (shouldQueryIndexer) {
         try {
-            const prefixesToQuery = [];
-            if (prefixFilter) {
-                prefixesToQuery.push(prefixFilter);
+            const res = await indexerSearchPackages({
+                query: options.query?.trim() || undefined,
+                kind: kind === 'all' ? undefined : kind,
+                deployer: namespaceFilter || undefined,
+                limit
+            });
+            indexerAvailable = true;
+            for (const pkg of res.packages) {
+                if (prefixFilter && !pkg.pkg_path.startsWith(prefixFilter))
+                    continue;
+                const ns = pkg.namespace || extractNamespace(pkg.pkg_path);
+                const cat = catalogByPath.get(pkg.pkg_path);
+                const indexerBoost = Math.round((pkg.package_score ?? 0) / 5);
+                resultsByPath.set(pkg.pkg_path, {
+                    pkgPath: pkg.pkg_path,
+                    name: cat?.name || pkg.name || extractName(pkg.pkg_path),
+                    kind: classifyKind(pkg.pkg_path),
+                    network: 'gnoland-1',
+                    source: cat ? 'indexer+catalog' : 'indexer',
+                    namespace: ns,
+                    ...(cat
+                        ? {
+                            purpose: cat.purpose,
+                            category: cat.category,
+                            signatures: cat.signatures,
+                            networkPaths: cat.network_paths
+                        }
+                        : {}),
+                    summary: cat?.summary || pkg.summary,
+                    era: pkg.era,
+                    domain: pkg.domain,
+                    securityModel: pkg.security_model,
+                    deployerTier: pkg.deployer_tier,
+                    packageScore: pkg.package_score,
+                    msgCallCount: pkg.msg_call_count,
+                    dependencies: cat?.dependencies ?? pkg.imports,
+                    score: 10 + indexerBoost + (cat ? 5 : 0)
+                });
             }
-            else if (namespaceFilter) {
-                if (kind !== 'realm')
-                    prefixesToQuery.push(`gno.land/p/${namespaceFilter}/`);
-                if (kind !== 'package')
-                    prefixesToQuery.push(`gno.land/r/${namespaceFilter}/`);
-            }
-            else {
-                if (kind !== 'realm')
-                    prefixesToQuery.push('gno.land/p/');
-                if (kind !== 'package')
-                    prefixesToQuery.push('gno.land/r/');
-            }
-            const batches = await Promise.all(prefixesToQuery.map((pfx) => qpaths(pfx, { rpcUrl })));
-            livePaths = Array.from(new Set(batches.flat()));
-            rpcAvailable = true;
         }
         catch (error) {
-            rpcError = error instanceof Error ? error.message : String(error);
+            indexerAvailable = false;
+            indexerError = error instanceof Error ? error.message : String(error);
+            if (sourceMode === 'indexer') {
+                throw error;
+            }
         }
     }
-    const resultsByPath = new Map();
-    for (const pkgPath of livePaths) {
-        const assetKind = classifyKind(pkgPath);
-        if (kind !== 'all' && assetKind !== kind)
-            continue;
-        const ns = extractNamespace(pkgPath);
-        if (namespaceFilter && ns.toLowerCase() !== namespaceFilter)
-            continue;
-        const cat = catalogByPath.get(pkgPath);
-        const name = cat?.name ?? extractName(pkgPath);
-        const haystack = [
-            pkgPath,
-            name,
-            ns,
-            cat?.purpose ?? '',
-            cat?.summary ?? '',
-            cat?.category ?? '',
-            cat?.signatures.join(' ') ?? ''
-        ]
-            .join(' ')
-            .toLowerCase();
-        let score = cat ? 5 : 1;
-        if (tokens.length > 0) {
-            let matched = 0;
-            if (name.toLowerCase() === query || pkgPath.toLowerCase() === query) {
-                score += 60;
-                matched += 1;
-            }
-            else if (haystack.includes(query)) {
-                score += 25;
-                matched += 1;
-            }
-            for (const token of tokens) {
-                if (name.toLowerCase().includes(token)) {
-                    score += 18;
-                    matched += 1;
-                }
-                else if (pkgPath.toLowerCase().includes(token)) {
-                    score += 12;
-                    matched += 1;
-                }
-                else if (haystack.includes(token)) {
-                    score += 6;
-                    matched += 1;
-                }
-            }
-            if (matched === 0)
-                continue;
-        }
-        else if (pkgPath.startsWith('gno.land/p/nt/')) {
-            score += 4;
-        }
-        resultsByPath.set(pkgPath, {
-            pkgPath,
-            name,
-            kind: assetKind,
-            network,
-            source: cat ? 'live+catalog' : 'live-rpc',
-            namespace: ns,
-            ...(cat
-                ? {
-                    purpose: cat.purpose,
-                    summary: cat.summary,
-                    category: cat.category,
-                    signatures: cat.signatures,
-                    dependencies: cat.dependencies,
-                    networkPaths: cat.network_paths
-                }
-                : {}),
-            score
-        });
+    else if (sourceMode === 'indexer' && network !== 'gnoland-1') {
+        throw new Error(`Indexer source only holds 'gnoland-1' packages, requested '${network}'.`);
     }
-    if (sourceMode !== 'live') {
+    if (sourceMode !== 'indexer') {
         const catalogMatches = searchCatalogAssets({
             query,
             network,
@@ -165,63 +120,77 @@ export async function discoverContracts(options) {
     const sorted = Array.from(resultsByPath.values()).sort((a, b) => b.score - a.score || a.pkgPath.localeCompare(b.pkgPath));
     return {
         network,
-        rpcUrl,
         query: options.query ?? '',
         kind,
-        totalLiveMatches: sorted.length,
-        rpcAvailable,
-        ...(rpcError ? { rpcError } : {}),
+        totalMatches: sorted.length,
+        ...(indexerAvailable !== undefined ? { indexerAvailable } : {}),
+        ...(indexerError ? { indexerError } : {}),
         contracts: sorted.slice(0, limit)
     };
 }
 export async function getChainOverview(network) {
-    const { network: resolvedNetwork, rpcUrl } = resolveRpcUrl(network);
+    const resolvedNetwork = normalizeNetwork(network);
     const catalogCount = loadCosmicBullCatalog().filter((a) => a.network === resolvedNetwork).length;
-    let status = null;
-    let pkgPaths = [];
-    let realmPaths = [];
-    let rpcError;
-    try {
-        const [st, pkgs, realms] = await Promise.all([
-            rpcStatus({ rpcUrl }),
-            qpaths('gno.land/p/', { rpcUrl }),
-            qpaths('gno.land/r/', { rpcUrl })
-        ]);
-        status = st;
-        pkgPaths = pkgs;
-        realmPaths = realms;
+    let indexerAvailable = false;
+    let indexerError;
+    let packages = 0;
+    let realms = 0;
+    let functions = 0;
+    let files = 0;
+    let deployers = 0;
+    let findings = 0;
+    let msgCalls = 0;
+    let byEra = {};
+    let byDomain = {};
+    let bySecurity = {};
+    let topDeployers = [];
+    if (resolvedNetwork === 'gnoland-1' && getConfig().indexerUrl) {
+        try {
+            const [stats, depRes] = await Promise.all([
+                indexerStats(),
+                indexerListDeployers({ limit: 15 })
+            ]);
+            indexerAvailable = true;
+            packages = stats.by_kind?.package ?? 0;
+            realms = stats.by_kind?.realm ?? 0;
+            functions = stats.total_functions;
+            files = stats.total_files;
+            deployers = stats.total_deployers;
+            findings = stats.total_findings;
+            msgCalls = stats.total_msg_calls;
+            byEra = stats.by_era ?? {};
+            byDomain = stats.by_domain ?? {};
+            bySecurity = stats.by_security ?? {};
+            topDeployers = depRes.deployers.map((d) => ({
+                deployer: d.deployer,
+                tier: d.tier,
+                reputationScore: d.reputation_score,
+                packageCount: d.package_count,
+                msgCalls: d.total_msg_calls
+            }));
+        }
+        catch (error) {
+            indexerError = error instanceof Error ? error.message : String(error);
+        }
     }
-    catch (error) {
-        rpcError = error instanceof Error ? error.message : String(error);
-    }
-    const nsCounts = new Map();
-    for (const p of pkgPaths) {
-        const ns = extractNamespace(p);
-        const entry = nsCounts.get(ns) ?? { packages: 0, realms: 0 };
-        entry.packages += 1;
-        nsCounts.set(ns, entry);
-    }
-    for (const r of realmPaths) {
-        const ns = extractNamespace(r);
-        const entry = nsCounts.get(ns) ?? { packages: 0, realms: 0 };
-        entry.realms += 1;
-        nsCounts.set(ns, entry);
-    }
-    const topNamespaces = Array.from(nsCounts.entries())
-        .map(([namespace, c]) => ({ namespace, ...c }))
-        .sort((a, b) => b.packages + b.realms - (a.packages + a.realms))
-        .slice(0, 15);
     return {
         network: resolvedNetwork,
-        status,
-        ...(rpcError ? { rpcError } : {}),
+        indexerAvailable,
+        ...(indexerError ? { indexerError } : {}),
         counts: {
-            packages: pkgPaths.length,
-            realms: realmPaths.length,
-            ntPackages: pkgPaths.filter((p) => p.startsWith('gno.land/p/nt/')).length,
+            packages,
+            realms,
+            functions,
+            files,
+            deployers,
+            findings,
+            msgCalls,
             catalogAssets: catalogCount
         },
-        topNamespaces
+        byEra,
+        byDomain,
+        bySecurity,
+        topDeployers
     };
 }
 export function lookupCatalogFallback(pkgPath, network) {

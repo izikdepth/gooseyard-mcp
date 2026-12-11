@@ -3,15 +3,36 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/izikdepth/gooseyard-mcp.git"
+  },
   "bin": {
     "gooseyard-mcp": "./dist/src/index.js"
   },
+  "files": [
+    "dist/",
+    "api/",
+    "scripts/",
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".mcp.json",
+    "claude_desktop_config.json"
+  ],
   "scripts": {
     "build": "tsc",
     "test:unit": "node --test test/*.test.mjs",
     "test:smoke": "node scripts/test-tools.mjs",
     "test": "npm run build && npm run test:unit && npm run test:smoke",
-    "start": "node dist/src/index.js"
+    "start": "node dist/src/index.js",
+    "setup": "node scripts/setup.mjs",
+    "mcp:config": "npm run build && node scripts/generate-mcp-config.mjs",
+    "release:pack": "npm test && node scripts/package-release.mjs",
+    "indexer:stats": "bash scripts/gno-indexer.sh stats",
+    "indexer:serve": "bash scripts/gno-indexer.sh serve",
+    "indexer:audit": "bash scripts/gno-indexer.sh audit",
+    "indexer:testgen": "bash scripts/gno-indexer.sh testgen"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

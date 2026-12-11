@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "gooseyard-gno": {
+      "command": "node",
+      "args": [
+        "dist/src/index.js"
+      ],
+      "env": {
+        "GNO_CHAIN_ID": "gnoland-1",
+        "GNO_INDEXER_URL": "http://127.0.0.1:1111"
+      }
+    },
+    "gooseyard-gno-indexer": {
+      "command": "bash",
+      "args": [
+        "scripts/gno-indexer.sh",
+        "mcp"
+      ]
+    }
+  }
+}

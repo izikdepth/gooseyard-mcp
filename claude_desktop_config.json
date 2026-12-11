@@ -3,12 +3,19 @@
     "gooseyard-gno": {
       "command": "node",
       "args": [
-        "/home/izik/Desktop/Gooseyard-Mcp/dist/src/index.js"
+        "/path/to/Gooseyard-Mcp/dist/src/index.js"
       ],
       "env": {
-        "GNO_RPC_URL": "https://rpc.onyx.testnets.gno.land:443",
-        "GNO_CHAIN_ID": "onyx-1"
+        "GNO_CHAIN_ID": "gnoland-1",
+        "GNO_INDEXER_URL": "http://127.0.0.1:1111"
       }
+    },
+    "gooseyard-gno-indexer": {
+      "command": "bash",
+      "args": [
+        "/path/to/Gooseyard-Mcp/scripts/gno-indexer.sh",
+        "mcp"
+      ]
     }
   }
 }

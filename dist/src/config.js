@@ -1,81 +1,152 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseGnoFunctionSignatures } from './gno/parser.js';
 export { parseGnoFunctionSignatures };
-export const DEFAULT_RPC_URL = 'https://rpc.onyx.testnets.gno.land:443';
-export const DEFAULT_CHAIN_ID = 'onyx-1';
-export const NETWORK_RPC_URLS = {
-    'onyx-1': 'https://rpc.onyx.testnets.gno.land:443',
-    'gnoland-1': 'https://rpc.gno.land:443'
-};
+export const DEFAULT_CHAIN_ID = 'gnoland-1';
+export const DEFAULT_INDEXER_URL = 'http://127.0.0.1:1111';
 export const COSMIC_BULL_NAMESPACES = {
     'onyx-1': 'g1ut6uspuh73e02yauxpmyt8g3wwddaq8utagvm3',
     'gnoland-1': 'g1qp5pt8cdq2f6kfdamn3yuxwg6quqnfpyewzz39'
 };
-export const DEFAULT_ALLOWED_REALMS = 'gno.land/r/g1ut6uspuh73e02yauxpmyt8g3wwddaq8utagvm3/invoices';
-export const DEFAULT_ALLOWED_FUNCS = [
-    'IsOverdue',
-    'OutstandingFrom',
-    'OverdueFrom',
-    'HasOverdueFrom',
-    'InvoiceInfo',
-    'Outstanding',
-    'Memo',
-    'StatusOf',
-    'HasInvoice',
-    'OpenOf',
-    'RecordsOf',
-    'IssuedOf',
-    'BalanceOf',
-    'Address',
-    'Height',
-    'Render',
-    'Records',
-    'Issuers',
-    'NextID',
-    'SettledTotal',
-    'FeesAccrued',
-    'Liabilities',
-    'Held',
-    'Surplus'
-];
-export const DEFAULT_ALLOWED_FUNCS_CSV = DEFAULT_ALLOWED_FUNCS.join(',');
-export const DISALLOWED_WRITE_FUNCS = [
-    'Issue',
-    'Pay',
-    'Void',
-    'Release',
-    'Claim',
-    'WithdrawFees',
-    'SweepSurplus'
-];
 export const ADDRESS_RE = /^g1[a-z0-9]{38}$/;
-export function parseCsv(value, fallback) {
-    const source = (value ?? fallback).trim();
-    if (!source)
-        return [];
-    return source
-        .split(',')
-        .map((entry) => entry.trim())
-        .filter(Boolean);
+const SIBLING_INDEXER_DIRS = ['Indexer', 'gooseyard-indexer', 'gooseyard', 'gno-indexer', 'indexer'];
+function resolvePackageRoot() {
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 6; i += 1) {
+        if (fs.existsSync(path.join(dir, 'package.json'))) {
+            return dir;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir)
+            break;
+        dir = parent;
+    }
+    return process.cwd();
+}
+function isExecutableFile(filePath) {
+    try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile())
+            return false;
+        fs.accessSync(filePath, fs.constants.X_OK);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function collectAncestorBases() {
+    const seen = new Set();
+    const bases = [];
+    for (const start of [process.cwd(), resolvePackageRoot()]) {
+        let dir = path.resolve(start);
+        for (let i = 0; i < 4; i += 1) {
+            if (!seen.has(dir)) {
+                seen.add(dir);
+                bases.push(dir);
+            }
+            const parent = path.dirname(dir);
+            if (parent === dir)
+                break;
+            dir = parent;
+        }
+    }
+    return bases;
+}
+/**
+ * Dynamically discover the `gooseyard` indexer binary via GNO_INDEXER_BIN,
+ * PATH, package-relative/sibling repo directories, or standard user bin dirs.
+ */
+export function resolveIndexerBin() {
+    const configured = process.env.GNO_INDEXER_BIN?.trim();
+    if (configured)
+        return configured;
+    const binNames = process.platform === 'win32' ? ['gooseyard.exe', 'gooseyard'] : ['gooseyard'];
+    const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    for (const dir of pathEntries) {
+        for (const name of binNames) {
+            const candidate = path.join(dir, name);
+            if (isExecutableFile(candidate))
+                return candidate;
+        }
+    }
+    const candidates = [];
+    for (const base of collectAncestorBases()) {
+        for (const name of binNames) {
+            candidates.push(path.join(base, name));
+            candidates.push(path.join(base, 'bin', name));
+            for (const sib of SIBLING_INDEXER_DIRS) {
+                candidates.push(path.join(base, sib, name));
+                candidates.push(path.join(base, sib, 'bin', name));
+            }
+        }
+    }
+    const home = os.homedir();
+    for (const name of binNames) {
+        candidates.push(path.join(home, '.local', 'bin', name));
+        candidates.push(path.join(home, 'go', 'bin', name));
+        candidates.push(path.join(home, 'bin', name));
+        candidates.push(path.join('/usr/local/bin', name));
+    }
+    for (const candidate of candidates) {
+        if (isExecutableFile(candidate))
+            return candidate;
+    }
+    return 'gooseyard';
+}
+/**
+ * Dynamically discover the `gno-index.db` SQLite database via GNO_INDEXER_DB,
+ * relative to the discovered indexer binary, sibling indexer directories, or XDG/home data dirs.
+ */
+export function resolveIndexerDb(binPath) {
+    const configured = process.env.GNO_INDEXER_DB?.trim();
+    if (configured)
+        return configured;
+    const candidates = [];
+    const resolvedBin = binPath ?? resolveIndexerBin();
+    if (resolvedBin.includes('/') || resolvedBin.includes('\\')) {
+        const binDir = path.dirname(path.resolve(resolvedBin));
+        candidates.push(path.join(binDir, 'data', 'gno-index.db'));
+        candidates.push(path.join(binDir, 'gno-index.db'));
+        candidates.push(path.join(binDir, '..', 'data', 'gno-index.db'));
+    }
+    for (const base of collectAncestorBases()) {
+        candidates.push(path.join(base, 'data', 'gno-index.db'));
+        candidates.push(path.join(base, 'gno-index.db'));
+        for (const sib of SIBLING_INDEXER_DIRS) {
+            candidates.push(path.join(base, sib, 'data', 'gno-index.db'));
+            candidates.push(path.join(base, sib, 'gno-index.db'));
+        }
+    }
+    const home = os.homedir();
+    const xdgData = process.env.XDG_DATA_HOME?.trim() || path.join(home, '.local', 'share');
+    candidates.push(path.join(xdgData, 'gooseyard', 'gno-index.db'));
+    candidates.push(path.join(home, '.gooseyard', 'gno-index.db'));
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate))
+            return path.resolve(candidate);
+    }
+    return './data/gno-index.db';
 }
 export function getConfig() {
+    const rawIndexerUrl = process.env.GNO_INDEXER_URL;
+    const indexerUrl = (rawIndexerUrl === undefined ? DEFAULT_INDEXER_URL : rawIndexerUrl).trim().replace(/\/+$/, '');
+    const indexerBin = resolveIndexerBin();
+    const indexerDb = resolveIndexerDb(indexerBin);
     return {
-        rpcUrl: process.env.GNO_RPC_URL ?? DEFAULT_RPC_URL,
         chainId: process.env.GNO_CHAIN_ID ?? DEFAULT_CHAIN_ID,
-        rpcTimeoutMs: Number(process.env.GNO_RPC_TIMEOUT_MS ?? '10000'),
-        allowedRealms: parseCsv(process.env.GNO_ALLOWED_REALMS, DEFAULT_ALLOWED_REALMS),
-        allowedFuncs: parseCsv(process.env.GNO_ALLOWED_FUNCS, DEFAULT_ALLOWED_FUNCS_CSV),
-        strictRealmsConfigured: Boolean(process.env.GNO_ALLOWED_REALMS?.trim()),
-        strictFuncsConfigured: Boolean(process.env.GNO_ALLOWED_FUNCS?.trim()),
-        enableInvoiceTools: /^(1|true|yes)$/i.test(process.env.GNO_ENABLE_INVOICE_TOOLS ?? ''),
-        indexerUrl: process.env.GNO_INDEXER_URL?.trim() || ''
+        indexerUrl,
+        indexerBin,
+        indexerDb,
+        indexerTimeoutMs: Number(process.env.GNO_INDEXER_TIMEOUT_MS ?? '15000')
     };
 }
 export const GNO_PKG_PATH_RE = /^gno\.land\/[pr]\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/;
 export function validateGnoPath(pkgPath, expectedKind) {
     const trimmed = String(pkgPath ?? '').trim().replace(/\/+$/, '');
-    if (!GNO_PKG_PATH_RE.test(trimmed)) {
+    if (!GNO_PKG_PATH_RE.test(trimmed) || trimmed.split('/').some((seg) => seg === '..' || seg === '.')) {
         throw new Error(`Invalid Gno package/realm path '${trimmed}'. Expected gno.land/p/... or gno.land/r/...`);
     }
     if (expectedKind === 'package' && !trimmed.startsWith('gno.land/p/')) {
@@ -86,83 +157,100 @@ export function validateGnoPath(pkgPath, expectedKind) {
     }
     return trimmed;
 }
-export function validateGenericReadExpression(expression) {
-    const trimmed = expression.trim();
-    if (!trimmed) {
-        throw new Error('expression is required');
+export function validateRelativeFilePath(file) {
+    const cleaned = String(file ?? '').trim().replace(/^\/+/, '');
+    if (!cleaned || cleaned.includes('\\') || cleaned.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+        throw new Error(`Invalid relative file path '${file}'`);
     }
-    if (/;|--|\$\{|`/.test(trimmed)) {
-        throw new Error('Unsafe expression rejected');
-    }
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$/.exec(trimmed);
-    if (!match) {
-        throw new Error('expression must look like FunctionName(args)');
-    }
-    return { funcName: match[1], expression: trimmed };
+    return cleaned;
 }
 export function normalizeNetwork(network) {
     const value = String(network ?? '').trim().toLowerCase();
     if (value === 'mainnet' || value === 'gno-mainnet' || value === 'gnoland-1') {
         return 'gnoland-1';
     }
-    if (value === '' || value === 'onyx' || value === 'onyx-1' || value === 'testnet') {
-        return value === '' ? (getConfig().chainId === 'gnoland-1' ? 'gnoland-1' : 'onyx-1') : 'onyx-1';
+    if (value === 'onyx' || value === 'onyx-1' || value === 'testnet') {
+        return 'onyx-1';
+    }
+    if (value === '') {
+        return getConfig().chainId === 'onyx-1' ? 'onyx-1' : 'gnoland-1';
     }
     throw new Error(`Unsupported network '${network}'. Use 'onyx-1' or 'gnoland-1'.`);
 }
-export function resolveRpcUrl(network) {
-    if (!network || !network.trim()) {
-        const cfg = getConfig();
-        const net = cfg.chainId === 'gnoland-1' ? 'gnoland-1' : 'onyx-1';
-        return { network: net, rpcUrl: cfg.rpcUrl };
-    }
-    const normalized = normalizeNetwork(network);
-    return { network: normalized, rpcUrl: NETWORK_RPC_URLS[normalized] };
-}
-let cachedCatalog = null;
+let cachedCatalogIndex = null;
 export function resolveCatalogPath() {
     const configured = process.env.GOOSEYARD_CATALOG_PATH?.trim();
     if (configured && fs.existsSync(configured)) {
         return configured;
     }
-    let dir = process.cwd();
-    for (let i = 0; i < 8; i += 1) {
-        const candidate = path.join(dir, 'api', 'catalog_data.json');
-        if (fs.existsSync(candidate))
-            return candidate;
-        const parent = path.dirname(dir);
-        if (parent === dir)
-            break;
-        dir = parent;
+    for (const start of [process.cwd(), resolvePackageRoot()]) {
+        let dir = start;
+        for (let i = 0; i < 8; i += 1) {
+            const candidate = path.join(dir, 'api', 'catalog_data.json');
+            if (fs.existsSync(candidate))
+                return candidate;
+            const parent = path.dirname(dir);
+            if (parent === dir)
+                break;
+            dir = parent;
+        }
     }
     return null;
 }
-export function loadCosmicBullCatalog() {
-    if (cachedCatalog)
-        return cachedCatalog.assets;
+function addLookupKey(map, key, asset) {
+    const normalized = key.trim().toLowerCase();
+    if (!normalized)
+        return;
+    const list = map.get(normalized);
+    if (list) {
+        if (!list.includes(asset))
+            list.push(asset);
+    }
+    else {
+        map.set(normalized, [asset]);
+    }
+}
+function getCatalogIndex() {
     const catalogPath = resolveCatalogPath();
     if (!catalogPath)
-        return [];
+        return null;
+    if (cachedCatalogIndex && cachedCatalogIndex.path === catalogPath) {
+        return cachedCatalogIndex;
+    }
     try {
         const raw = fs.readFileSync(catalogPath, 'utf8');
-        cachedCatalog = JSON.parse(raw);
-        return Array.isArray(cachedCatalog.assets) ? cachedCatalog.assets : [];
+        const parsed = JSON.parse(raw);
+        const assets = Array.isArray(parsed.assets) ? parsed.assets : [];
+        const byImportPath = new Map();
+        const byLookupKey = new Map();
+        for (const asset of assets) {
+            byImportPath.set(asset.import_path, asset);
+            addLookupKey(byLookupKey, asset.import_path, asset);
+            addLookupKey(byLookupKey, asset.name, asset);
+            addLookupKey(byLookupKey, asset.item, asset);
+            addLookupKey(byLookupKey, `${asset.kind === 'package' ? 'p' : 'r'}/${asset.name}`, asset);
+        }
+        cachedCatalogIndex = { path: catalogPath, assets, byImportPath, byLookupKey };
+        return cachedCatalogIndex;
     }
     catch {
-        return [];
+        return null;
     }
+}
+export function loadCosmicBullCatalog() {
+    return getCatalogIndex()?.assets ?? [];
 }
 export function isCosmicBullPath(pkgPath) {
     const trimmed = pkgPath.trim();
     if (!trimmed)
         return false;
-    return loadCosmicBullCatalog().some((asset) => asset.import_path === trimmed);
+    return Boolean(getCatalogIndex()?.byImportPath.has(trimmed));
 }
 export function searchCatalogAssets(options) {
     const assets = loadCosmicBullCatalog();
     const query = String(options.query ?? '').trim().toLowerCase();
     const tokens = query.split(/\s+/).filter(Boolean);
-    const netFilter = options.network ?? 'onyx-1';
+    const netFilter = options.network ?? 'gnoland-1';
     const kindFilter = options.kind ?? 'all';
     const limit = Math.max(1, Math.min(options.limit ?? 10, 30));
     const scored = assets
@@ -207,11 +295,7 @@ export function searchCatalogAssets(options) {
 }
 export function findCatalogAsset(nameOrPath, network) {
     const target = nameOrPath.trim().toLowerCase();
-    const assets = loadCosmicBullCatalog();
-    const matches = assets.filter((a) => a.import_path.toLowerCase() === target ||
-        a.name.toLowerCase() === target ||
-        a.item.toLowerCase() === target ||
-        `${a.kind === 'package' ? 'p' : 'r'}/${a.name}`.toLowerCase() === target);
+    const matches = getCatalogIndex()?.byLookupKey.get(target) ?? [];
     if (!network) {
         return { asset: matches[0] ?? null, otherNetworks: matches.slice(1) };
     }
@@ -219,92 +303,10 @@ export function findCatalogAsset(nameOrPath, network) {
     const others = matches.filter((a) => a.network !== network);
     return { asset: exact, otherNetworks: others };
 }
-export function ensureRealmAllowed(realm) {
-    const normalized = realm.trim();
-    if (!normalized) {
-        throw new Error('realm is required');
-    }
-    const { allowedRealms } = getConfig();
-    if (!allowedRealms.includes(normalized)) {
-        throw new Error(`Realm '${normalized}' is not on the allowlist. Allowed: ${allowedRealms.join(', ') || 'none'}`);
-    }
-    return normalized;
-}
 export function validateAddress(value) {
     const trimmed = value.trim();
     if (!ADDRESS_RE.test(trimmed)) {
         throw new Error(`Address '${trimmed}' must match ^g1[a-z0-9]{38}$`);
     }
     return trimmed;
-}
-export function parseFunctionSignature(signature) {
-    const trimmed = signature.trim();
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$/.exec(trimmed);
-    if (!match) {
-        return { name: null, firstParam: null };
-    }
-    const [, name, params] = match;
-    const firstParam = params
-        .split(',')
-        .map((value) => value.trim())
-        .filter(Boolean)[0] ?? null;
-    return { name, firstParam };
-}
-export function validateEvalExpression(expression) {
-    const trimmed = expression.trim();
-    if (!trimmed) {
-        throw new Error('expression is required');
-    }
-    if (/;|--|\$\{|`/.test(trimmed)) {
-        throw new Error('Unsafe expression rejected');
-    }
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$/.exec(trimmed);
-    if (!match) {
-        throw new Error('expression must look like FunctionName(args)');
-    }
-    const [, funcName, argsText] = match;
-    const args = argsText
-        .split(',')
-        .map((value) => value.trim())
-        .filter(Boolean);
-    for (const arg of args) {
-        if (/^-\d+(?:\.\d+)?$/.test(arg)) {
-            throw new Error(`Negative numeric argument '${arg}' is not allowed in read-only calls.`);
-        }
-    }
-    const { allowedFuncs } = getConfig();
-    if (!allowedFuncs.includes(funcName)) {
-        throw new Error(`Function '${funcName}' is not allowlisted. Allowed: ${allowedFuncs.join(', ') || 'none'}`);
-    }
-    return trimmed;
-}
-export function guardAllowlistAgainstCurRealm(functionSignatures, allowlist = getConfig().allowedFuncs) {
-    const allowSet = new Set(allowlist);
-    for (const signature of functionSignatures) {
-        const parsed = parseFunctionSignature(signature);
-        if (!parsed.name || !parsed.firstParam)
-            continue;
-        if (parsed.firstParam === 'cur realm' && allowSet.has(parsed.name)) {
-            throw new Error(`Allowlisted function '${parsed.name}' has a 'cur realm' first parameter and is forbidden.`);
-        }
-    }
-    for (const signature of functionSignatures) {
-        const parsed = parseFunctionSignature(signature);
-        if (!parsed.name || !parsed.firstParam)
-            continue;
-        if (parsed.firstParam === 'cur realm' && allowSet.has(parsed.name)) {
-            throw new Error(`Function '${parsed.name}' with 'cur realm' is not allowed on the read-only allowlist.`);
-        }
-    }
-}
-export function parseGnoFunctionNames(raw) {
-    const sigs = parseGnoFunctionSignatures(raw);
-    if (sigs.length > 0) {
-        return sigs.map((entry) => entry.name);
-    }
-    const text = String(raw ?? '').trim();
-    if (!text)
-        return [];
-    const matches = [...text.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)];
-    return matches.map((match) => match[1]);
 }

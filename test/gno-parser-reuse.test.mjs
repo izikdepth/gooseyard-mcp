@@ -111,55 +111,69 @@ test('discoverContracts works in catalog mode', async () => {
 });
 
 test('generateIntegrationGuide & resolveDependencyTree produce reuse guidance via catalog fallback', async () => {
-  const coinioPath = 'gno.land/p/g1qp5pt8cdq2f6kfdamn3yuxwg6quqnfpyewzz39/coinio';
-  const guide = await generateIntegrationGuide(coinioPath, 'gnoland-1');
-  assert.equal(guide.kind, 'package');
-  assert.equal(guide.packageName, 'coinio');
-  assert.ok(guide.api.capabilityHelpers.some((f) => f.name === 'Receive'));
-  assert.ok(guide.api.readOnlyApi.some((f) => f.name === 'HeldAt'));
-  assert.ok(guide.reuseSnippet.includes(`import "${coinioPath}"`));
+  const prev = process.env.GNO_INDEXER_URL;
+  process.env.GNO_INDEXER_URL = '';
+  try {
+    const coinioPath = 'gno.land/p/g1qp5pt8cdq2f6kfdamn3yuxwg6quqnfpyewzz39/coinio';
+    const guide = await generateIntegrationGuide(coinioPath, 'gnoland-1');
+    assert.equal(guide.kind, 'package');
+    assert.equal(guide.packageName, 'coinio');
+    assert.ok(guide.api.capabilityHelpers.some((f) => f.name === 'Receive'));
+    assert.ok(guide.api.readOnlyApi.some((f) => f.name === 'HeldAt'));
+    assert.ok(guide.reuseSnippet.includes(`import "${coinioPath}"`));
 
-  const deps = await resolveDependencyTree(coinioPath, 'gnoland-1', 2);
-  assert.equal(deps.root, coinioPath);
-  assert.ok(deps.stdlibImports.includes('chain/banker'));
+    const deps = await resolveDependencyTree(coinioPath, 'gnoland-1', 2);
+    assert.equal(deps.root, coinioPath);
+    assert.ok(deps.stdlibImports.includes('chain/banker'));
+  } finally {
+    if (prev === undefined) delete process.env.GNO_INDEXER_URL;
+    else process.env.GNO_INDEXER_URL = prev;
+  }
 });
 
 test('buildUnsignedCallTx validates crossing entrypoints and arg count', async () => {
-  const budgetsPath = 'gno.land/r/g1qp5pt8cdq2f6kfdamn3yuxwg6quqnfpyewzz39/budgets';
-  const validAddr = 'g1qp5pt8cdq2f6kfdamn3yuxwg6quqnfpyewzz39';
-  const tx = await buildUnsignedCallTx({
-    realm: budgetsPath,
-    funcName: 'Draw',
-    args: [1, 500000],
-    caller: validAddr,
-    network: 'gnoland-1'
-  });
-  assert.equal(tx.signed, false);
-  assert.equal(tx.requiresUserSignature, true);
-  assert.deepEqual(tx.unsignedMsgCall.args, ['1', '500000']);
-  assert.ok(tx.gnokeyCommand.includes('gnokey maketx call'));
+  const prev = process.env.GNO_INDEXER_URL;
+  process.env.GNO_INDEXER_URL = '';
+  try {
+    const budgetsPath = 'gno.land/r/g1qp5pt8cdq2f6kfdamn3yuxwg6quqnfpyewzz39/budgets';
+    const validAddr = 'g1qp5pt8cdq2f6kfdamn3yuxwg6quqnfpyewzz39';
+    const tx = await buildUnsignedCallTx({
+      realm: budgetsPath,
+      funcName: 'Draw',
+      args: [1, 500000],
+      caller: validAddr,
+      network: 'gnoland-1'
+    });
+    assert.equal(tx.signed, false);
+    assert.equal(tx.requiresUserSignature, true);
+    assert.deepEqual(tx.unsignedMsgCall.args, ['1', '500000']);
+    assert.ok(tx.gnokeyCommand.includes('gnokey maketx call'));
 
-  // Rejects read-only function
-  await assert.rejects(
-    () =>
-      buildUnsignedCallTx({
-        realm: budgetsPath,
-        funcName: 'PoolOf',
-        args: [validAddr],
-        network: 'gnoland-1'
-      }),
-    /NOT a crossing entrypoint/
-  );
+    // Rejects read-only function
+    await assert.rejects(
+      () =>
+        buildUnsignedCallTx({
+          realm: budgetsPath,
+          funcName: 'PoolOf',
+          args: [validAddr],
+          network: 'gnoland-1'
+        }),
+      /NOT a crossing entrypoint/
+    );
 
-  // Rejects wrong argument count (Draw expects 2 args after cur realm)
-  await assert.rejects(
-    () =>
-      buildUnsignedCallTx({
-        realm: budgetsPath,
-        funcName: 'Draw',
-        args: [1],
-        network: 'gnoland-1'
-      }),
-    /Argument count mismatch/
-  );
+    // Rejects wrong argument count (Draw expects 2 args after cur realm)
+    await assert.rejects(
+      () =>
+        buildUnsignedCallTx({
+          realm: budgetsPath,
+          funcName: 'Draw',
+          args: [1],
+          network: 'gnoland-1'
+        }),
+      /Argument count mismatch/
+    );
+  } finally {
+    if (prev === undefined) delete process.env.GNO_INDEXER_URL;
+    else process.env.GNO_INDEXER_URL = prev;
+  }
 });

@@ -1,4 +1,4 @@
-import { findCatalogAsset, getConfig, normalizeNetwork, validateAddress, validateGnoPath, validateRelativeFilePath } from '../config.js';
+import { findCatalogAsset, getCatalogAssetFile, getCatalogAssetFileNames, getConfig, normalizeNetwork, validateAddress, validateGnoPath, validateRelativeFilePath } from '../config.js';
 import { mapWithConcurrency } from './cache.js';
 import { indexerPackageContext } from './indexer.js';
 import { extractGnoDependencies, parseGnoFunctionSignatures, parseGnomodToml, parseGnoSourceFile } from './parser.js';
@@ -13,9 +13,26 @@ function buildCombinedSource(files) {
         .map((name) => `// === ${name} ===\n${files[name]}`)
         .join('\n\n');
 }
-export async function readSource(pkgPath, network, file) {
+function isTestFileName(name) {
+    return name.endsWith('_test.gno') || name.endsWith('_filetest.gno');
+}
+function attachLazySource(obj, files) {
+    let cached;
+    Object.defineProperty(obj, 'source', {
+        enumerable: false,
+        configurable: true,
+        get() {
+            if (cached === undefined) {
+                cached = buildCombinedSource(files);
+            }
+            return cached;
+        }
+    });
+}
+export async function readSource(pkgPath, network, file, options = {}) {
     const normalized = validateGnoPath(pkgPath);
     const safeFile = file ? validateRelativeFilePath(file) : undefined;
+    const includeTests = options.includeTests ?? true;
     const resolvedNetwork = normalizeNetwork(network);
     const target = safeFile ? `${normalized}/${safeFile}` : normalized;
     const { asset } = findCatalogAsset(normalized, resolvedNetwork);
@@ -26,11 +43,14 @@ export async function readSource(pkgPath, network, file) {
             if (typeof bundle !== 'string') {
                 const allFiles = {};
                 for (const f of bundle.package?.files ?? []) {
+                    if (!safeFile && !includeTests && isTestFileName(f.filename))
+                        continue;
                     allFiles[f.filename] = f.content;
                 }
                 if (bundle.package?.gnomod_toml && !allFiles['gnomod.toml']) {
                     allFiles['gnomod.toml'] = bundle.package.gnomod_toml;
                 }
+                const deps = bundle.package?.imports?.filter((d) => d.startsWith('gno.land/')) ?? extractGnoDependencies(allFiles);
                 if (safeFile) {
                     if (!(safeFile in allFiles)) {
                         throw new Error(`File '${safeFile}' not found in indexed package '${normalized}'`);
@@ -42,21 +62,22 @@ export async function readSource(pkgPath, network, file) {
                         indexed: true,
                         files,
                         source: allFiles[safeFile],
-                        dependencies: bundle.package?.imports?.filter((d) => d.startsWith('gno.land/')) ?? extractGnoDependencies(allFiles),
+                        dependencies: deps,
                         signatures: asset?.signatures ?? []
                     };
                 }
                 const fileList = Object.keys(allFiles).sort();
-                return {
+                const res = {
                     pkgPath: target,
                     network: resolvedNetwork,
                     indexed: true,
                     fileList,
                     files: allFiles,
-                    source: buildCombinedSource(allFiles),
-                    dependencies: bundle.package?.imports?.filter((d) => d.startsWith('gno.land/')) ?? extractGnoDependencies(allFiles),
+                    dependencies: deps,
                     signatures: asset?.signatures ?? []
                 };
+                attachLazySource(res, allFiles);
+                return res;
             }
         }
         catch (error) {
@@ -64,21 +85,50 @@ export async function readSource(pkgPath, network, file) {
         }
     }
     if (asset) {
-        if (safeFile && !(safeFile in asset.files)) {
-            throw new Error(`File '${safeFile}' not found in catalog package '${normalized}'`);
+        if (safeFile) {
+            const single = getCatalogAssetFile(asset, safeFile);
+            if (single === undefined) {
+                throw new Error(`File '${safeFile}' not found in catalog package '${normalized}'`);
+            }
+            return {
+                pkgPath: target,
+                network: resolvedNetwork,
+                indexed: false,
+                fallback: 'vendored-catalog',
+                ...(indexerError ? { indexerError } : {}),
+                files: { [safeFile]: single },
+                source: single,
+                dependencies: asset.dependencies,
+                signatures: asset.signatures
+            };
         }
-        const files = safeFile ? { [safeFile]: asset.files[safeFile] } : asset.files;
-        return {
+        let files;
+        if (includeTests) {
+            files = asset.files;
+        }
+        else {
+            files = {};
+            for (const fn of getCatalogAssetFileNames(asset)) {
+                if (isTestFileName(fn))
+                    continue;
+                const content = getCatalogAssetFile(asset, fn);
+                if (content !== undefined)
+                    files[fn] = content;
+            }
+        }
+        const res = {
             pkgPath: target,
             network: resolvedNetwork,
             indexed: false,
             fallback: 'vendored-catalog',
             ...(indexerError ? { indexerError } : {}),
+            fileList: Object.keys(files).sort(),
             files,
-            source: safeFile ? asset.files[safeFile] : buildCombinedSource(files),
             dependencies: asset.dependencies,
             signatures: asset.signatures
         };
+        attachLazySource(res, files);
+        return res;
     }
     throw new Error(indexerError ??
         `Package '${normalized}' was not found in the ${resolvedNetwork} indexer or vendored catalog.`);
@@ -149,11 +199,11 @@ export async function listFunctions(pkgPath, network) {
     const resolvedNetwork = normalizeNetwork(network);
     const { asset } = findCatalogAsset(normalized, resolvedNetwork);
     try {
-        const src = await readSource(normalized, resolvedNetwork);
+        const src = await readSource(normalized, resolvedNetwork, undefined, { includeTests: false });
         const files = (src.files ?? {});
         const sigLines = [];
         for (const [fn, content] of Object.entries(files)) {
-            if (!fn.endsWith('.gno') || fn.endsWith('_test.gno') || fn.endsWith('_filetest.gno'))
+            if (!fn.endsWith('.gno') || isTestFileName(fn))
                 continue;
             const parsed = parseGnoSourceFile(fn, content);
             for (const decl of parsed.decls) {
@@ -168,7 +218,7 @@ export async function listFunctions(pkgPath, network) {
             kind,
             network: resolvedNetwork,
             source: src.indexed ? 'indexer-source-parsed' : 'vendored-catalog-fallback',
-            ...('indexerError' in src && src.indexerError ? { indexerError: src.indexerError } : {}),
+            ...(src.indexerError ? { indexerError: src.indexerError } : {}),
             functions,
             readOnlyFunctions: functions.filter((f) => !f.mutatesState).map((f) => f.name),
             crossingFunctions: functions.filter((f) => f.isCrossing).map((f) => f.name),
@@ -193,13 +243,38 @@ export async function listFunctions(pkgPath, network) {
         throw error;
     }
 }
-export async function resolveDependencyTree(pkgPath, network, maxDepth = 4) {
+export async function resolveDependencyTree(pkgPath, network, maxDepth = 4, seedRoot) {
     const root = validateGnoPath(pkgPath);
     const resolvedNetwork = normalizeNetwork(network);
     const nodes = {};
     const stdlibSet = new Set();
     const visited = new Set([root]);
-    let frontier = [{ path: root, depth: 0 }];
+    const indexerEnabled = resolvedNetwork === 'gnoland-1' && Boolean(getConfig().indexerUrl);
+    let frontier = [];
+    if (seedRoot) {
+        const rootKind = root.startsWith('gno.land/p/') ? 'package' : 'realm';
+        nodes[root] = {
+            pkgPath: root,
+            kind: rootKind,
+            existsOnNetwork: seedRoot.existsOnNetwork,
+            source: seedRoot.source,
+            gnoDependencies: seedRoot.gnoDependencies,
+            stdlibDependencies: seedRoot.stdlibDependencies
+        };
+        for (const s of seedRoot.stdlibDependencies)
+            stdlibSet.add(s);
+        if (maxDepth > 0) {
+            for (const dep of seedRoot.gnoDependencies) {
+                if (!visited.has(dep)) {
+                    visited.add(dep);
+                    frontier.push({ path: dep, depth: 1 });
+                }
+            }
+        }
+    }
+    else {
+        frontier = [{ path: root, depth: 0 }];
+    }
     const inspectNode = async (current) => {
         const kind = current.path.startsWith('gno.land/p/') ? 'package' : 'realm';
         let existsOnNetwork = false;
@@ -208,27 +283,65 @@ export async function resolveDependencyTree(pkgPath, network, maxDepth = 4) {
         const stdDepSet = new Set();
         let nodeError;
         try {
-            const srcRes = await readSource(current.path, resolvedNetwork);
-            existsOnNetwork = Boolean(srcRes.indexed || findCatalogAsset(current.path, resolvedNetwork).asset);
-            source = srcRes.indexed ? 'mainnet-indexer' : 'catalog-fallback';
-            const files = (srcRes.files ?? {});
-            for (const [fn, content] of Object.entries(files)) {
-                if (!fn.endsWith('.gno') || fn.endsWith('_test.gno') || fn.endsWith('_filetest.gno'))
-                    continue;
-                const parsed = parseGnoSourceFile(fn, content);
-                for (const imp of parsed.imports) {
-                    if (imp.isStdlib)
-                        stdDepSet.add(imp.path);
-                    else
-                        gnoDepSet.add(imp.path);
+            let resolvedViaFastPath = false;
+            // For indexer-backed lookups, fetch lightweight metadata (files: false) first
+            // so transitive dependency traversal skips transferring full source files.
+            if (indexerEnabled) {
+                try {
+                    const bundle = await indexerPackageContext(current.path, { format: 'json', files: false });
+                    if (typeof bundle !== 'string' && bundle.package && Array.isArray(bundle.package.imports)) {
+                        existsOnNetwork = true;
+                        source = 'mainnet-indexer';
+                        for (const dep of bundle.package.imports) {
+                            if (dep.startsWith('gno.land/'))
+                                gnoDepSet.add(dep);
+                            else
+                                stdDepSet.add(dep);
+                        }
+                        resolvedViaFastPath = true;
+                    }
+                }
+                catch {
+                    // Fall through to readSource (which handles catalog fallback and detailed error reporting)
                 }
             }
-            if (gnoDepSet.size === 0 && Array.isArray(srcRes.dependencies)) {
-                for (const dep of srcRes.dependencies) {
-                    if (dep.startsWith('gno.land/'))
-                        gnoDepSet.add(dep);
-                    else
-                        stdDepSet.add(dep);
+            if (!resolvedViaFastPath) {
+                const cat = findCatalogAsset(current.path, resolvedNetwork).asset;
+                if (!indexerEnabled && cat && Array.isArray(cat.dependencies)) {
+                    // Catalog metadata already carries all non-test dependencies without decompressing files
+                    existsOnNetwork = true;
+                    source = 'catalog-fallback';
+                    for (const dep of cat.dependencies) {
+                        if (dep.startsWith('gno.land/'))
+                            gnoDepSet.add(dep);
+                        else
+                            stdDepSet.add(dep);
+                    }
+                }
+                else {
+                    const srcRes = await readSource(current.path, resolvedNetwork, undefined, { includeTests: false });
+                    existsOnNetwork = Boolean(srcRes.indexed || cat);
+                    source = srcRes.indexed ? 'mainnet-indexer' : 'catalog-fallback';
+                    const files = (srcRes.files ?? {});
+                    for (const [fn, content] of Object.entries(files)) {
+                        if (!fn.endsWith('.gno') || isTestFileName(fn))
+                            continue;
+                        const parsed = parseGnoSourceFile(fn, content);
+                        for (const imp of parsed.imports) {
+                            if (imp.isStdlib)
+                                stdDepSet.add(imp.path);
+                            else
+                                gnoDepSet.add(imp.path);
+                        }
+                    }
+                    if (gnoDepSet.size === 0 && Array.isArray(srcRes.dependencies)) {
+                        for (const dep of srcRes.dependencies) {
+                            if (dep.startsWith('gno.land/'))
+                                gnoDepSet.add(dep);
+                            else
+                                stdDepSet.add(dep);
+                        }
+                    }
                 }
             }
         }
@@ -286,37 +399,65 @@ export async function generateIntegrationGuide(pkgPath, network) {
     const kind = normalized.startsWith('gno.land/p/') ? 'package' : 'realm';
     const resolvedNetwork = normalizeNetwork(network);
     const { asset, otherNetworks } = findCatalogAsset(normalized, resolvedNetwork);
-    const [srcRes, fnRes, depRes] = await Promise.all([
-        readSource(normalized, resolvedNetwork),
-        listFunctions(normalized, resolvedNetwork),
-        resolveDependencyTree(normalized, resolvedNetwork, 2)
-    ]);
+    // Single root fetch + single parse pass (instead of 3 fetches and 4 parses)
+    const srcRes = await readSource(normalized, resolvedNetwork, undefined, { includeTests: false });
     const files = (srcRes.files ?? {});
     let packageName = normalized.split('/').pop() ?? 'pkg';
     let packageDoc = '';
     const allDecls = [];
+    const sigLines = [];
+    const gnoDepSet = new Set();
+    const stdDepSet = new Set();
     let gnomod;
     for (const [fn, content] of Object.entries(files)) {
         if (fn === 'gnomod.toml' || fn === 'gno.mod') {
             gnomod = parseGnomodToml(content);
             continue;
         }
-        if (!fn.endsWith('.gno') || fn.endsWith('_test.gno') || fn.endsWith('_filetest.gno'))
+        if (!fn.endsWith('.gno') || isTestFileName(fn))
             continue;
         const parsed = parseGnoSourceFile(fn, content);
         if (parsed.packageName)
             packageName = parsed.packageName;
         if (parsed.packageDoc && !packageDoc)
             packageDoc = parsed.packageDoc;
-        allDecls.push(...parsed.decls);
+        for (const imp of parsed.imports) {
+            if (imp.isStdlib)
+                stdDepSet.add(imp.path);
+            else
+                gnoDepSet.add(imp.path);
+        }
+        for (const decl of parsed.decls) {
+            allDecls.push(decl);
+            if (decl.kind === 'func' || decl.kind === 'method') {
+                sigLines.push(decl.signature);
+            }
+        }
     }
+    if (gnoDepSet.size === 0 && Array.isArray(srcRes.dependencies)) {
+        for (const dep of srcRes.dependencies) {
+            if (dep.startsWith('gno.land/'))
+                gnoDepSet.add(dep);
+            else
+                stdDepSet.add(dep);
+        }
+    }
+    const rootGnoDeps = Array.from(gnoDepSet).sort();
+    const rootStdDeps = Array.from(stdDepSet).sort();
+    const parsedFuncs = parseGnoFunctionSignatures(sigLines.join('\n'));
+    const depRes = await resolveDependencyTree(normalized, resolvedNetwork, 2, {
+        existsOnNetwork: Boolean(srcRes.indexed || asset),
+        source: srcRes.indexed ? 'mainnet-indexer' : 'catalog-fallback',
+        gnoDependencies: rootGnoDeps,
+        stdlibDependencies: rootStdDeps
+    });
     const docByFunc = new Map();
     for (const d of allDecls) {
         if ((d.kind === 'func' || d.kind === 'method') && d.doc && !docByFunc.has(d.name)) {
             docByFunc.set(d.name, d.doc);
         }
     }
-    const enrichedFuncs = fnRes.functions.map((f) => ({
+    const enrichedFuncs = parsedFuncs.map((f) => ({
         ...f,
         doc: docByFunc.get(f.name) ?? ''
     }));
@@ -389,8 +530,8 @@ export async function generateIntegrationGuide(pkgPath, network) {
         dependencies: {
             allAvailableOnTargetNetwork: depRes.allDependenciesAvailable,
             missingDependencies: depRes.missingDependencies,
-            gnoImports: depRes.nodes[normalized]?.gnoDependencies ?? [],
-            stdlibImports: depRes.nodes[normalized]?.stdlibDependencies ?? []
+            gnoImports: rootGnoDeps,
+            stdlibImports: rootStdDeps
         },
         api: {
             readOnlyApi,

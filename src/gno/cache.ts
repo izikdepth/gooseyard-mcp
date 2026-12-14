@@ -1,24 +1,50 @@
 /**
- * Bounded LRU+TTL cache with in-flight request coalescing (singleflight)
- * and bounded-concurrency async mapping.
+ * Bounded LRU+TTL+byte-budget cache with in-flight request coalescing (singleflight),
+ * conditional-revalidation metadata, and bounded-concurrency async mapping.
  */
+
+export interface CacheMeta {
+  etag?: string;
+  lastModified?: string;
+}
 
 interface CacheEntry<V> {
   value: V;
   expiresAt: number;
+  bytes: number;
+  meta?: CacheMeta;
+}
+
+export function estimateByteSize(value: unknown): number {
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8');
+  if (Buffer.isBuffer(value)) return value.length;
+  if (value === null || value === undefined) return 8;
+  try {
+    return Buffer.byteLength(JSON.stringify(value), 'utf8');
+  } catch {
+    return 1024;
+  }
 }
 
 export class TtlLruCache<V = unknown> {
   private readonly store = new Map<string, CacheEntry<V>>();
   private readonly inFlight = new Map<string, Promise<V>>();
+  private totalBytes = 0;
 
-  constructor(private readonly maxEntries = 512) {}
+  constructor(
+    private readonly maxEntries = 512,
+    private readonly maxBytes = 16 * 1024 * 1024
+  ) {}
+
+  private evictKey(key: string, entry: CacheEntry<V>): void {
+    this.store.delete(key);
+    this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
+  }
 
   get(key: string): V | undefined {
     const entry = this.store.get(key);
     if (!entry) return undefined;
     if (Date.now() > entry.expiresAt) {
-      this.store.delete(key);
       return undefined;
     }
     // Refresh recency for LRU ordering
@@ -27,36 +53,82 @@ export class TtlLruCache<V = unknown> {
     return entry.value;
   }
 
-  set(key: string, value: V, ttlMs: number): void {
-    if (ttlMs <= 0 || this.maxEntries <= 0) return;
-    if (this.store.has(key)) {
+  /**
+   * Return entry regardless of TTL expiration so callers can perform conditional
+   * HTTP revalidation (If-None-Match / If-Modified-Since) when expired.
+   */
+  getWithMeta(key: string): { value: V; fresh: boolean; meta?: CacheMeta } | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    const fresh = Date.now() <= entry.expiresAt;
+    if (fresh) {
       this.store.delete(key);
-    } else if (this.store.size >= this.maxEntries) {
-      const oldestKey = this.store.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.store.delete(oldestKey);
-      }
+      this.store.set(key, entry);
     }
-    this.store.set(key, { value, expiresAt: Date.now() + ttlMs });
+    return { value: entry.value, fresh, meta: entry.meta };
+  }
+
+  touch(key: string, ttlMs: number): void {
+    const entry = this.store.get(key);
+    if (!entry || ttlMs <= 0) return;
+    entry.expiresAt = Date.now() + ttlMs;
+    this.store.delete(key);
+    this.store.set(key, entry);
+  }
+
+  set(key: string, value: V, ttlMs: number, bytes = 0, meta?: CacheMeta): void {
+    if (ttlMs <= 0 || this.maxEntries <= 0) return;
+    const entryBytes = Math.max(0, bytes);
+    if (this.maxBytes > 0 && entryBytes > this.maxBytes) {
+      return;
+    }
+
+    const existing = this.store.get(key);
+    if (existing) {
+      this.evictKey(key, existing);
+    }
+
+    while (
+      this.store.size >= this.maxEntries ||
+      (this.maxBytes > 0 && this.totalBytes + entryBytes > this.maxBytes && this.store.size > 0)
+    ) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.store.get(oldestKey)!;
+      this.evictKey(oldestKey, oldest);
+    }
+
+    this.store.set(key, { value, expiresAt: Date.now() + ttlMs, bytes: entryBytes, meta });
+    this.totalBytes += entryBytes;
   }
 
   clear(): void {
     this.store.clear();
     this.inFlight.clear();
+    this.totalBytes = 0;
   }
 
   get size(): number {
     return this.store.size;
   }
 
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
   /**
    * Return a cached value if fresh, otherwise coalesce concurrent callers
    * for the same key into a single loader execution.
    */
-  async getOrLoad(key: string, ttlMs: number, loader: () => Promise<V>, bypassCache = false): Promise<V> {
-    if (!bypassCache && ttlMs > 0) {
-      const cached = this.get(key);
-      if (cached !== undefined) return cached;
+  async getOrLoad(
+    key: string,
+    ttlMs: number,
+    loader: (stale?: { value: V; meta?: CacheMeta }) => Promise<V | { value: V; bytes?: number; meta?: CacheMeta }>,
+    bypassCache = false
+  ): Promise<V> {
+    const inspected = !bypassCache && ttlMs > 0 ? this.getWithMeta(key) : undefined;
+    if (inspected?.fresh) {
+      return inspected.value;
     }
 
     const existing = this.inFlight.get(key);
@@ -64,9 +136,17 @@ export class TtlLruCache<V = unknown> {
 
     const promise = (async () => {
       try {
-        const value = await loader();
+        const loaded = await loader(inspected ? { value: inspected.value, meta: inspected.meta } : undefined);
+        const isWrapped =
+          loaded !== null &&
+          typeof loaded === 'object' &&
+          'value' in loaded &&
+          ('bytes' in loaded || 'meta' in loaded);
+        const value = isWrapped ? (loaded as { value: V }).value : (loaded as V);
+        const bytes = isWrapped ? ((loaded as { bytes?: number }).bytes ?? 0) : 0;
+        const meta = isWrapped ? (loaded as { meta?: CacheMeta }).meta : undefined;
         if (ttlMs > 0) {
-          this.set(key, value, ttlMs);
+          this.set(key, value, ttlMs, bytes, meta);
         }
         return value;
       } finally {

@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+import { TtlLruCache } from './gno/cache.js';
 import { parseGnoFunctionSignatures } from './gno/parser.js';
 export { parseGnoFunctionSignatures };
 export const DEFAULT_CHAIN_ID = 'gnoland-1';
@@ -12,10 +14,17 @@ export const COSMIC_BULL_NAMESPACES = {
 };
 export const ADDRESS_RE = /^g1[a-z0-9]{38}$/;
 const SIBLING_INDEXER_DIRS = ['Indexer', 'gooseyard-indexer', 'gooseyard', 'gno-indexer', 'indexer'];
+const PACK_MAGIC = 'GYPC0001';
+const BLOB_CACHE_TTL_MS = 300_000;
+const catalogBlobCache = new TtlLruCache(128, 4 * 1024 * 1024);
+let cachedPkgRoot = null;
 function resolvePackageRoot() {
+    if (cachedPkgRoot !== null)
+        return cachedPkgRoot;
     let dir = path.dirname(fileURLToPath(import.meta.url));
     for (let i = 0; i < 6; i += 1) {
         if (fs.existsSync(path.join(dir, 'package.json'))) {
+            cachedPkgRoot = dir;
             return dir;
         }
         const parent = path.dirname(dir);
@@ -23,7 +32,8 @@ function resolvePackageRoot() {
             break;
         dir = parent;
     }
-    return process.cwd();
+    cachedPkgRoot = process.cwd();
+    return cachedPkgRoot;
 }
 function isExecutableFile(filePath) {
     try {
@@ -55,21 +65,32 @@ function collectAncestorBases() {
     }
     return bases;
 }
+let cachedBinEntry = null;
+let cachedDbEntry = null;
+let cachedCatalogPathEntry = null;
 /**
  * Dynamically discover the `gooseyard` indexer binary via GNO_INDEXER_BIN,
  * PATH, package-relative/sibling repo directories, or standard user bin dirs.
+ * Memoized by cwd + relevant environment variables to eliminate repeated stat syscalls.
  */
 export function resolveIndexerBin() {
     const configured = process.env.GNO_INDEXER_BIN?.trim();
     if (configured)
         return configured;
+    const cwd = process.cwd();
+    const key = `${cwd}\0${process.env.PATH ?? ''}`;
+    if (cachedBinEntry && cachedBinEntry.key === key) {
+        return cachedBinEntry.value;
+    }
     const binNames = process.platform === 'win32' ? ['gooseyard.exe', 'gooseyard'] : ['gooseyard'];
     const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
     for (const dir of pathEntries) {
         for (const name of binNames) {
             const candidate = path.join(dir, name);
-            if (isExecutableFile(candidate))
+            if (isExecutableFile(candidate)) {
+                cachedBinEntry = { key, value: candidate };
                 return candidate;
+            }
         }
     }
     const candidates = [];
@@ -91,21 +112,30 @@ export function resolveIndexerBin() {
         candidates.push(path.join('/usr/local/bin', name));
     }
     for (const candidate of candidates) {
-        if (isExecutableFile(candidate))
+        if (isExecutableFile(candidate)) {
+            cachedBinEntry = { key, value: candidate };
             return candidate;
+        }
     }
+    cachedBinEntry = { key, value: 'gooseyard' };
     return 'gooseyard';
 }
 /**
  * Dynamically discover the `gno-index.db` SQLite database via GNO_INDEXER_DB,
  * relative to the discovered indexer binary, sibling indexer directories, or XDG/home data dirs.
+ * Memoized by cwd + resolved binary + relevant environment variables.
  */
 export function resolveIndexerDb(binPath) {
     const configured = process.env.GNO_INDEXER_DB?.trim();
     if (configured)
         return configured;
-    const candidates = [];
+    const cwd = process.cwd();
     const resolvedBin = binPath ?? resolveIndexerBin();
+    const key = `${cwd}\0${resolvedBin}\0${process.env.XDG_DATA_HOME ?? ''}`;
+    if (cachedDbEntry && cachedDbEntry.key === key) {
+        return cachedDbEntry.value;
+    }
+    const candidates = [];
     if (resolvedBin.includes('/') || resolvedBin.includes('\\')) {
         const binDir = path.dirname(path.resolve(resolvedBin));
         candidates.push(path.join(binDir, 'data', 'gno-index.db'));
@@ -125,23 +155,47 @@ export function resolveIndexerDb(binPath) {
     candidates.push(path.join(xdgData, 'gooseyard', 'gno-index.db'));
     candidates.push(path.join(home, '.gooseyard', 'gno-index.db'));
     for (const candidate of candidates) {
-        if (fs.existsSync(candidate))
-            return path.resolve(candidate);
+        if (fs.existsSync(candidate)) {
+            const resolved = path.resolve(candidate);
+            cachedDbEntry = { key, value: resolved };
+            return resolved;
+        }
     }
+    cachedDbEntry = { key, value: './data/gno-index.db' };
     return './data/gno-index.db';
 }
+let lastChainId;
+let lastRawIndexerUrl;
+let lastRawTimeout;
+let cachedConfigValue = null;
 export function getConfig() {
+    const rawChainId = process.env.GNO_CHAIN_ID ?? DEFAULT_CHAIN_ID;
     const rawIndexerUrl = process.env.GNO_INDEXER_URL;
-    const indexerUrl = (rawIndexerUrl === undefined ? DEFAULT_INDEXER_URL : rawIndexerUrl).trim().replace(/\/+$/, '');
-    const indexerBin = resolveIndexerBin();
-    const indexerDb = resolveIndexerDb(indexerBin);
-    return {
-        chainId: process.env.GNO_CHAIN_ID ?? DEFAULT_CHAIN_ID,
+    const rawTimeout = process.env.GNO_INDEXER_TIMEOUT_MS ?? '15000';
+    if (cachedConfigValue !== null &&
+        lastChainId === rawChainId &&
+        lastRawIndexerUrl === rawIndexerUrl &&
+        lastRawTimeout === rawTimeout) {
+        return cachedConfigValue;
+    }
+    const effectiveUrl = rawIndexerUrl === undefined ? DEFAULT_INDEXER_URL : rawIndexerUrl;
+    const indexerUrl = effectiveUrl.trim().replace(/\/+$/, '');
+    const cfg = {
+        chainId: rawChainId,
         indexerUrl,
-        indexerBin,
-        indexerDb,
-        indexerTimeoutMs: Number(process.env.GNO_INDEXER_TIMEOUT_MS ?? '15000')
+        get indexerBin() {
+            return resolveIndexerBin();
+        },
+        get indexerDb() {
+            return resolveIndexerDb(resolveIndexerBin());
+        },
+        indexerTimeoutMs: Number(rawTimeout)
     };
+    lastChainId = rawChainId;
+    lastRawIndexerUrl = rawIndexerUrl;
+    lastRawTimeout = rawTimeout;
+    cachedConfigValue = cfg;
+    return cfg;
 }
 export const GNO_PKG_PATH_RE = /^gno\.land\/[pr]\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/;
 export function validateGnoPath(pkgPath, expectedKind) {
@@ -179,23 +233,57 @@ export function normalizeNetwork(network) {
 }
 let cachedCatalogIndex = null;
 export function resolveCatalogPath() {
-    const configured = process.env.GOOSEYARD_CATALOG_PATH?.trim();
+    const configured = process.env.GOOSEYARD_CATALOG_PATH?.trim() ?? '';
+    const cwd = process.cwd();
+    const key = `${cwd}\0${configured}`;
+    if (cachedCatalogPathEntry && cachedCatalogPathEntry.key === key) {
+        return cachedCatalogPathEntry.value;
+    }
     if (configured && fs.existsSync(configured)) {
+        cachedCatalogPathEntry = { key, value: configured };
         return configured;
     }
-    for (const start of [process.cwd(), resolvePackageRoot()]) {
+    const candidates = ['catalog.pack', 'catalog_data.json'];
+    for (const start of [cwd, resolvePackageRoot()]) {
         let dir = start;
         for (let i = 0; i < 8; i += 1) {
-            const candidate = path.join(dir, 'api', 'catalog_data.json');
-            if (fs.existsSync(candidate))
-                return candidate;
+            for (const fileName of candidates) {
+                const candidate = path.join(dir, 'api', fileName);
+                if (fs.existsSync(candidate)) {
+                    cachedCatalogPathEntry = { key, value: candidate };
+                    return candidate;
+                }
+            }
             const parent = path.dirname(dir);
             if (parent === dir)
                 break;
             dir = parent;
         }
     }
+    cachedCatalogPathEntry = { key, value: null };
     return null;
+}
+function readPackedBlob(packPath, metaEnd, blobs, blobId) {
+    if (blobId === null || blobId === undefined)
+        return '';
+    if (blobId === -1)
+        return '';
+    const cacheKey = `${packPath}:${blobId}`;
+    const cached = catalogBlobCache.get(cacheKey);
+    if (cached !== undefined)
+        return cached;
+    const [offset, compLen] = blobs[blobId];
+    const compBuf = Buffer.allocUnsafe(compLen);
+    const fd = fs.openSync(packPath, 'r');
+    try {
+        fs.readSync(fd, compBuf, 0, compLen, metaEnd + offset);
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+    const decoded = zlib.brotliDecompressSync(compBuf).toString('utf8');
+    catalogBlobCache.set(cacheKey, decoded, BLOB_CACHE_TTL_MS, Buffer.byteLength(decoded));
+    return decoded;
 }
 function addLookupKey(map, key, asset) {
     const normalized = key.trim().toLowerCase();
@@ -210,7 +298,172 @@ function addLookupKey(map, key, asset) {
         map.set(normalized, [asset]);
     }
 }
+function buildSearchBuckets(records) {
+    const buckets = new Map();
+    const add = (key, rec) => {
+        const arr = buckets.get(key);
+        if (arr)
+            arr.push(rec);
+        else
+            buckets.set(key, [rec]);
+    };
+    for (const rec of records) {
+        add('all:all', rec);
+        add(`${rec.asset.network}:all`, rec);
+        add(`all:${rec.asset.kind}`, rec);
+        add(`${rec.asset.network}:${rec.asset.kind}`, rec);
+    }
+    return buckets;
+}
+function buildCatalogIndex(catalogPath, assets, docSnippets, packMeta) {
+    const byImportPath = new Map();
+    const byLookupKey = new Map();
+    const searchRecords = [];
+    for (let i = 0; i < assets.length; i += 1) {
+        const asset = assets[i];
+        byImportPath.set(asset.import_path, asset);
+        addLookupKey(byLookupKey, asset.import_path, asset);
+        addLookupKey(byLookupKey, asset.name, asset);
+        addLookupKey(byLookupKey, asset.item, asset);
+        addLookupKey(byLookupKey, `${asset.kind === 'package' ? 'p' : 'r'}/${asset.name}`, asset);
+        const haystackLower = [
+            asset.name,
+            asset.role,
+            asset.category ?? '',
+            asset.purpose,
+            asset.summary ?? '',
+            docSnippets[i],
+            asset.import_path,
+            asset.signatures.join(' '),
+            asset.dependencies.join(' ')
+        ]
+            .join(' ')
+            .toLowerCase();
+        const searchHit = {
+            id: asset.id,
+            name: asset.name,
+            item: asset.item,
+            kind: asset.kind,
+            role: asset.role,
+            category: asset.category,
+            network: asset.network,
+            import_path: asset.import_path,
+            network_paths: asset.network_paths,
+            purpose: asset.purpose,
+            summary: asset.summary,
+            source_url: asset.source_url,
+            license: asset.license,
+            dependencies: asset.dependencies,
+            test_dependencies: asset.test_dependencies,
+            signatures: asset.signatures,
+            sha256: asset.sha256,
+            score: 0,
+            compatible_on_network: true
+        };
+        searchRecords.push({
+            index: i,
+            asset,
+            searchHit,
+            nameLower: asset.name.toLowerCase(),
+            haystackLower,
+            baseKindBoost: asset.kind === 'package' ? 4 : 0
+        });
+    }
+    return {
+        path: catalogPath,
+        assets,
+        byImportPath,
+        byLookupKey,
+        buckets: buildSearchBuckets(searchRecords),
+        searchCache: new TtlLruCache(128, 1024 * 1024),
+        packMeta
+    };
+}
+const PACK_META_SYM = Symbol('packMeta');
+const packedAssetProto = {
+    get files() {
+        const m = this[PACK_META_SYM];
+        const out = {};
+        for (const [fn, blobId] of Object.entries(m.fileBlobIds)) {
+            out[fn] = readPackedBlob(m.packPath, m.metaEnd, m.blobs, blobId);
+        }
+        return out;
+    },
+    get doc() {
+        const m = this[PACK_META_SYM];
+        if (m.docBlobId === null || m.docBlobId === undefined)
+            return undefined;
+        return readPackedBlob(m.packPath, m.metaEnd, m.blobs, m.docBlobId);
+    },
+    get limitations() {
+        const m = this[PACK_META_SYM];
+        if (m.limBlobId === null || m.limBlobId === undefined)
+            return undefined;
+        return readPackedBlob(m.packPath, m.metaEnd, m.blobs, m.limBlobId);
+    },
+    get gnomod() {
+        const m = this[PACK_META_SYM];
+        if (m.gnomodBlobId === null || m.gnomodBlobId === undefined)
+            return undefined;
+        return readPackedBlob(m.packPath, m.metaEnd, m.blobs, m.gnomodBlobId);
+    }
+};
+function loadPackedCatalogIndex(packPath) {
+    const fd = fs.openSync(packPath, 'r');
+    try {
+        const header = Buffer.allocUnsafe(16);
+        const bytesRead = fs.readSync(fd, header, 0, 16, 0);
+        if (bytesRead < 16 || header.subarray(0, 8).toString('ascii') !== PACK_MAGIC) {
+            return null;
+        }
+        const metaLen = header.readUInt32LE(8);
+        const metaEnd = 16 + metaLen;
+        const metaBuf = Buffer.allocUnsafe(metaLen);
+        fs.readSync(fd, metaBuf, 0, metaLen, 16);
+        const meta = JSON.parse(zlib.brotliDecompressSync(metaBuf).toString('utf8'));
+        const fileBlobIdsByAsset = new Map();
+        const docSnippets = [];
+        const assets = new Array(meta.assets.length);
+        for (let i = 0; i < meta.assets.length; i += 1) {
+            const entry = meta.assets[i];
+            docSnippets.push(entry.docSnippet ?? '');
+            const fileBlobIds = entry.fileBlobIds ?? {};
+            const docBlobId = entry.docBlobId ?? null;
+            const limBlobId = entry.limBlobId ?? null;
+            const gnomodBlobId = entry.gnomodBlobId ?? null;
+            delete entry.docSnippet;
+            delete entry.fileBlobIds;
+            delete entry.docBlobId;
+            delete entry.limBlobId;
+            delete entry.gnomodBlobId;
+            const asset = Object.setPrototypeOf(entry, packedAssetProto);
+            asset[PACK_META_SYM] = {
+                packPath,
+                metaEnd,
+                blobs: meta.blobs,
+                fileBlobIds,
+                docBlobId,
+                limBlobId,
+                gnomodBlobId
+            };
+            fileBlobIdsByAsset.set(asset, fileBlobIds);
+            assets[i] = asset;
+        }
+        return buildCatalogIndex(packPath, assets, docSnippets, {
+            packPath,
+            metaEnd,
+            blobs: meta.blobs,
+            fileBlobIdsByAsset
+        });
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+}
 function getCatalogIndex() {
+    if (cachedCatalogIndex && !process.env.GOOSEYARD_CATALOG_PATH?.trim()) {
+        return cachedCatalogIndex;
+    }
     const catalogPath = resolveCatalogPath();
     if (!catalogPath)
         return null;
@@ -218,24 +471,47 @@ function getCatalogIndex() {
         return cachedCatalogIndex;
     }
     try {
+        if (catalogPath.endsWith('.pack')) {
+            const packed = loadPackedCatalogIndex(catalogPath);
+            if (packed) {
+                cachedCatalogIndex = packed;
+                return cachedCatalogIndex;
+            }
+        }
         const raw = fs.readFileSync(catalogPath, 'utf8');
         const parsed = JSON.parse(raw);
         const assets = Array.isArray(parsed.assets) ? parsed.assets : [];
-        const byImportPath = new Map();
-        const byLookupKey = new Map();
-        for (const asset of assets) {
-            byImportPath.set(asset.import_path, asset);
-            addLookupKey(byLookupKey, asset.import_path, asset);
-            addLookupKey(byLookupKey, asset.name, asset);
-            addLookupKey(byLookupKey, asset.item, asset);
-            addLookupKey(byLookupKey, `${asset.kind === 'package' ? 'p' : 'r'}/${asset.name}`, asset);
-        }
-        cachedCatalogIndex = { path: catalogPath, assets, byImportPath, byLookupKey };
+        const docSnippets = assets.map((a) => (a.doc ?? '').slice(0, 600));
+        cachedCatalogIndex = buildCatalogIndex(catalogPath, assets, docSnippets);
         return cachedCatalogIndex;
     }
     catch {
         return null;
     }
+}
+/** Read a single file from a catalog asset without decompressing sibling files or doc/limitations blobs. */
+export function getCatalogAssetFile(asset, filename) {
+    const idx = getCatalogIndex();
+    const packMeta = idx?.packMeta;
+    if (packMeta) {
+        const fileBlobIds = packMeta.fileBlobIdsByAsset.get(asset);
+        if (fileBlobIds && filename in fileBlobIds) {
+            return readPackedBlob(packMeta.packPath, packMeta.metaEnd, packMeta.blobs, fileBlobIds[filename]);
+        }
+        return undefined;
+    }
+    return asset.files[filename];
+}
+/** List file names belonging to a catalog asset without decompressing file contents. */
+export function getCatalogAssetFileNames(asset) {
+    const idx = getCatalogIndex();
+    const packMeta = idx?.packMeta;
+    if (packMeta) {
+        const fileBlobIds = packMeta.fileBlobIdsByAsset.get(asset);
+        if (fileBlobIds)
+            return Object.keys(fileBlobIds);
+    }
+    return Object.keys(asset.files ?? {});
 }
 export function loadCosmicBullCatalog() {
     return getCatalogIndex()?.assets ?? [];
@@ -247,60 +523,77 @@ export function isCosmicBullPath(pkgPath) {
     return Boolean(getCatalogIndex()?.byImportPath.has(trimmed));
 }
 export function searchCatalogAssets(options) {
-    const assets = loadCosmicBullCatalog();
+    const idx = getCatalogIndex();
+    if (!idx)
+        return [];
     const query = String(options.query ?? '').trim().toLowerCase();
-    const tokens = query.split(/\s+/).filter(Boolean);
     const netFilter = options.network ?? 'gnoland-1';
     const kindFilter = options.kind ?? 'all';
     const limit = Math.max(1, Math.min(options.limit ?? 10, 30));
-    const scored = assets
-        .filter((asset) => netFilter === 'all' || asset.network === netFilter)
-        .filter((asset) => kindFilter === 'all' || asset.kind === kindFilter)
-        .map((asset) => {
-        const baseKindBoost = asset.kind === 'package' ? 4 : 0;
+    const cacheKey = `${netFilter}:${kindFilter}:${limit}:${query}`;
+    const cached = idx.searchCache.get(cacheKey);
+    if (cached)
+        return cached;
+    const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    const records = idx.buckets.get(`${netFilter}:${kindFilter}`) ?? [];
+    const matches = [];
+    for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i];
         let matchScore = 0;
-        const haystack = [
-            asset.name,
-            asset.role,
-            asset.category ?? '',
-            asset.purpose,
-            asset.summary ?? '',
-            (asset.doc ?? '').slice(0, 600),
-            asset.import_path,
-            asset.signatures.join(' '),
-            asset.dependencies.join(' ')
-        ]
-            .join(' ')
-            .toLowerCase();
-        if (query && asset.name.toLowerCase() === query)
-            matchScore += 50;
-        if (query && haystack.includes(query))
-            matchScore += 20;
-        for (const token of tokens) {
-            if (asset.name.toLowerCase().includes(token))
-                matchScore += 15;
-            else if (haystack.includes(token))
-                matchScore += 6;
+        if (tokens.length > 0) {
+            if (rec.nameLower === query)
+                matchScore += 50;
+            if (rec.haystackLower.includes(query))
+                matchScore += 20;
+            for (let t = 0; t < tokens.length; t += 1) {
+                const token = tokens[t];
+                if (rec.nameLower.includes(token))
+                    matchScore += 15;
+                else if (rec.haystackLower.includes(token))
+                    matchScore += 6;
+            }
+            if (matchScore === 0)
+                continue;
         }
-        return {
-            ...asset,
-            matchScore,
-            score: matchScore + baseKindBoost,
-            compatible_on_network: true
-        };
-    })
-        .filter((item) => tokens.length === 0 || item.matchScore > 0)
-        .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-    return scored.slice(0, limit).map(({ matchScore: _ignored, ...rest }) => rest);
+        matches.push({ rec, score: matchScore + rec.baseKindBoost });
+    }
+    matches.sort((a, b) => b.score - a.score || a.rec.asset.name.localeCompare(b.rec.asset.name));
+    const out = [];
+    const count = Math.min(limit, matches.length);
+    for (let i = 0; i < count; i += 1) {
+        const { rec, score } = matches[i];
+        out.push({ ...rec.searchHit, score });
+    }
+    idx.searchCache.set(cacheKey, out, 300_000, count * 256);
+    return out;
 }
 export function findCatalogAsset(nameOrPath, network) {
+    const idx = getCatalogIndex();
+    if (!idx)
+        return { asset: null, otherNetworks: [] };
     const target = nameOrPath.trim().toLowerCase();
-    const matches = getCatalogIndex()?.byLookupKey.get(target) ?? [];
-    if (!network) {
-        return { asset: matches[0] ?? null, otherNetworks: matches.slice(1) };
+    const matches = idx.byLookupKey.get(target);
+    if (!matches || matches.length === 0) {
+        return { asset: null, otherNetworks: [] };
     }
-    const exact = matches.find((a) => a.network === network) ?? null;
-    const others = matches.filter((a) => a.network !== network);
+    if (!network) {
+        return matches.length === 1
+            ? { asset: matches[0], otherNetworks: [] }
+            : { asset: matches[0], otherNetworks: matches.slice(1) };
+    }
+    if (matches.length === 1) {
+        const only = matches[0];
+        return only.network === network ? { asset: only, otherNetworks: [] } : { asset: null, otherNetworks: matches };
+    }
+    let exact = null;
+    const others = [];
+    for (let i = 0; i < matches.length; i += 1) {
+        const item = matches[i];
+        if (!exact && item.network === network)
+            exact = item;
+        else
+            others.push(item);
+    }
     return { asset: exact, otherNetworks: others };
 }
 export function validateAddress(value) {

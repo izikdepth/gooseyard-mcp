@@ -1,3 +1,20 @@
+import { TtlLruCache } from './cache.js';
+const PARSE_CACHE_TTL_MS = 300_000;
+const parsedSourceCache = new TtlLruCache(512, 4 * 1024 * 1024);
+const parsedSigCache = new TtlLruCache(512, 2 * 1024 * 1024);
+function fastContentKey(prefix, content) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    const len = content.length;
+    // Cap sampling to <= 128 chars so cache lookups stay sub-microsecond on large .gno files
+    const step = len > 128 ? Math.floor(len / 128) : 1;
+    for (let i = 0; i < len; i += step) {
+        const c = content.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    }
+    return `${prefix}:${len}:${h1 >>> 0}:${h2 >>> 0}:${content.slice(0, 8)}:${content.slice(-8)}`;
+}
 function isRealmType(rawType) {
     const t = rawType.trim();
     return t === 'realm' || t.includes('.uverse.realm');
@@ -77,54 +94,53 @@ function readBalancedGroup(input, openIdx, openChar = '(', closeChar = ')') {
 }
 function splitTopLevelCommas(input) {
     const parts = [];
-    let current = '';
+    let spanStart = 0;
     let quote = null;
     let depth = 0;
     for (let i = 0; i < input.length; i += 1) {
         const ch = input[i];
         if (quote) {
-            current += ch;
             if (ch === quote && (quote === '`' || input[i - 1] !== '\\'))
                 quote = null;
             continue;
         }
         if (ch === '"' || ch === "'" || ch === '`') {
             quote = ch;
-            current += ch;
             continue;
         }
         if (ch === '(' || ch === '{' || ch === '[')
             depth += 1;
-        if (ch === ')' || ch === '}' || ch === ']')
+        else if (ch === ')' || ch === '}' || ch === ']')
             depth = Math.max(0, depth - 1);
-        if (ch === ',' && depth === 0) {
-            if (current.trim())
-                parts.push(current.trim());
-            current = '';
-            continue;
+        else if (ch === ',' && depth === 0) {
+            const slice = input.slice(spanStart, i).trim();
+            if (slice)
+                parts.push(slice);
+            spanStart = i + 1;
         }
-        current += ch;
     }
-    if (current.trim())
-        parts.push(current.trim());
+    const tail = input.slice(spanStart).trim();
+    if (tail)
+        parts.push(tail);
     return parts;
 }
+const TYPE_KEYWORD_SET = new Set(['func', 'struct', 'interface', 'map', 'chan']);
 function splitNameAndType(group) {
     const trimmed = group.trim();
     if (!trimmed)
         return null;
-    // Find first top-level whitespace separating identifier name from type (e.g., `cb func(a int) bool` or `x []string`)
     const m = /^([A-Za-z_][A-Za-z0-9_]*)\s+([\s\S]+)$/.exec(trimmed);
     if (!m)
         return null;
     const candidateName = m[1];
-    // Go type keywords that cannot be parameter names without a following type
-    if (candidateName === 'func' || candidateName === 'struct' || candidateName === 'interface' || candidateName === 'map' || candidateName === 'chan') {
+    if (TYPE_KEYWORD_SET.has(candidateName)) {
         return null;
     }
     return { name: candidateName, type: m[2].trim() };
 }
 function parseParamListText(paramList) {
+    if (!paramList.trim())
+        return [];
     const groups = splitTopLevelCommas(paramList);
     const parsed = [];
     let pendingNames = [];
@@ -134,7 +150,6 @@ function parseParamListText(paramList) {
             continue;
         const named = splitNameAndType(trimmed);
         if (!named) {
-            // Either an unnamed type (`string`, `func(int) bool`, `[]byte`) or a shared-type identifier (`a` in `a, b int64`)
             if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
                 pendingNames.push(trimmed);
             }
@@ -161,35 +176,40 @@ function parseParamListText(paramList) {
 }
 /**
  * Strip Go block comments outside string/raw-string literals while preserving newlines
- * so line-oriented doc comment attachment remains accurate.
+ * so line-oriented doc comment attachment remains accurate. Uses fast slice spans instead
+ * of char-by-char concatenation and short-circuits in O(1) when no block comment exists.
  */
 export function stripGoBlockComments(source) {
-    let out = '';
+    if (source.indexOf('/*') === -1)
+        return source;
+    const chunks = [];
+    let spanStart = 0;
     let quote = null;
     let inLineComment = false;
     let inBlockComment = false;
+    let blockNewlines = 0;
     for (let i = 0; i < source.length; i += 1) {
         const ch = source[i];
         const next = source[i + 1];
         if (inLineComment) {
-            out += ch;
             if (ch === '\n')
                 inLineComment = false;
             continue;
         }
         if (inBlockComment) {
-            if (ch === '*' && next === '/') {
-                inBlockComment = false;
-                out += '  ';
-                i += 1;
+            if (ch === '\n') {
+                blockNewlines += 1;
             }
-            else {
-                out += ch === '\n' ? '\n' : ' ';
+            else if (ch === '*' && next === '/') {
+                inBlockComment = false;
+                chunks.push(blockNewlines > 0 ? '\n'.repeat(blockNewlines) : ' ');
+                blockNewlines = 0;
+                i += 1;
+                spanStart = i + 1;
             }
             continue;
         }
         if (quote) {
-            out += ch;
             if (ch === quote && (quote === '`' || source[i - 1] !== '\\')) {
                 quote = null;
             }
@@ -197,22 +217,25 @@ export function stripGoBlockComments(source) {
         }
         if (ch === '/' && next === '/') {
             inLineComment = true;
-            out += '//';
             i += 1;
             continue;
         }
         if (ch === '/' && next === '*') {
+            if (i > spanStart)
+                chunks.push(source.slice(spanStart, i));
             inBlockComment = true;
-            out += '  ';
+            blockNewlines = 0;
             i += 1;
             continue;
         }
         if (ch === '"' || ch === "'" || ch === '`') {
             quote = ch;
         }
-        out += ch;
     }
-    return out;
+    if (!inBlockComment && spanStart < source.length) {
+        chunks.push(source.slice(spanStart));
+    }
+    return chunks.join('');
 }
 function parseSignatureParts(line) {
     let cursor = line.trim();
@@ -246,26 +269,38 @@ export function parseGnoFunctionSignatures(raw) {
     const text = String(raw ?? '').trim();
     if (!text)
         return [];
+    const cacheKey = fastContentKey('sig', text);
+    const cached = parsedSigCache.get(cacheKey);
+    if (cached)
+        return cached;
     const results = [];
     let lines = [];
-    try {
-        const parsed = JSON.parse(text);
-        const items = Array.isArray(parsed)
-            ? parsed
-            : parsed && typeof parsed === 'object'
-                ? Object.values(parsed)
-                : [];
-        for (const entry of items) {
-            const structured = parseStructuredQfuncEntry(entry);
-            if (structured) {
-                results.push(structured);
-            }
-            else {
-                lines.push(String(entry));
+    if (text.startsWith('[') || text.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(text);
+            const items = Array.isArray(parsed)
+                ? parsed
+                : parsed && typeof parsed === 'object'
+                    ? Object.values(parsed)
+                    : [];
+            for (const entry of items) {
+                const structured = parseStructuredQfuncEntry(entry);
+                if (structured) {
+                    results.push(structured);
+                }
+                else {
+                    lines.push(String(entry));
+                }
             }
         }
+        catch {
+            lines = text
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean);
+        }
     }
-    catch {
+    else {
         lines = text
             .split('\n')
             .map((l) => l.trim())
@@ -300,13 +335,13 @@ export function parseGnoFunctionSignatures(raw) {
             mutatesState
         });
     }
+    parsedSigCache.set(cacheKey, results, PARSE_CACHE_TTL_MS, text.length * 2);
     return results;
 }
 export function extractGnoImports(content) {
     const cleaned = stripGoBlockComments(content);
     const imports = [];
     const seen = new Set();
-    // Multi-line import blocks
     for (const blockMatch of cleaned.matchAll(/^\s*import\s*\(([\s\S]*?)\)/gm)) {
         const block = blockMatch[1];
         for (const line of block.split('\n')) {
@@ -324,7 +359,6 @@ export function extractGnoImports(content) {
             }
         }
     }
-    // Single-line imports
     for (const lineMatch of cleaned.matchAll(/^\s*import\s+(?:([A-Za-z_][A-Za-z0-9_]*|\.)\s+)?"([^"]+)"/gm)) {
         const pkg = lineMatch[2];
         if (!seen.has(pkg)) {
@@ -343,7 +377,8 @@ export function extractGnoDependencies(files) {
     for (const [name, content] of Object.entries(files)) {
         if (!name.endsWith('.gno') || name.endsWith('_test.gno') || name.endsWith('_filetest.gno'))
             continue;
-        for (const imp of extractGnoImports(content)) {
+        const parsed = parseGnoSourceFile(name, content);
+        for (const imp of parsed.imports) {
             if (!imp.isStdlib)
                 deps.add(imp.path);
         }
@@ -351,7 +386,6 @@ export function extractGnoDependencies(files) {
     return Array.from(deps).sort();
 }
 function stripTrailingBodyBrace(text) {
-    // Find `{` at paren depth 0 that opens the function body (not `interface{...}` / `struct{...}` inside params/return)
     let parenDepth = 0;
     let quote = null;
     for (let i = 0; i < text.length; i += 1) {
@@ -370,7 +404,6 @@ function stripTrailingBodyBrace(text) {
         else if (ch === ')')
             parenDepth = Math.max(0, parenDepth - 1);
         else if (ch === '{' && parenDepth === 0) {
-            // If previous token was `interface` or `struct`, keep scanning; otherwise this opens the body
             const prefix = text.slice(0, i).trimEnd();
             if (!/(?:interface|struct)$/.test(prefix)) {
                 return text.slice(0, i).trim();
@@ -381,38 +414,41 @@ function stripTrailingBodyBrace(text) {
 }
 function normalizeMultiLineSignature(rawLines) {
     const joined = rawLines
-        .map((l) => l.replace(/\/\/.*$/, '').trim())
+        .map((l) => {
+        const idx = l.indexOf('//');
+        return (idx >= 0 ? l.slice(0, idx) : l).trim();
+    })
         .filter(Boolean)
         .join(' ');
-    const cleaned = stripTrailingBodyBrace(joined)
+    return stripTrailingBodyBrace(joined)
         .replace(/\s*,\s*/g, ', ')
         .replace(/\(\s+/g, '(')
         .replace(/\s+\)/g, ')')
         .replace(/,\s*\)/g, ')')
         .replace(/\s+/g, ' ')
         .trim();
-    return cleaned;
 }
 function hasCompleteFuncHeader(lines) {
-    const joined = lines.map((l) => l.replace(/\/\/.*$/, '')).join(' ');
+    const joined = lines
+        .map((l) => {
+        const idx = l.indexOf('//');
+        return idx >= 0 ? l.slice(0, idx) : l;
+    })
+        .join(' ');
     const openIdx = joined.indexOf('(');
     if (openIdx < 0)
         return false;
-    // Must have balanced param/receiver parens and either `{` or end of header
     const firstGroup = readBalancedGroup(joined, openIdx);
     if (!firstGroup)
         return false;
-    let rest = joined.slice(firstGroup.closeIdx + 1).trimStart();
+    const rest = joined.slice(firstGroup.closeIdx + 1).trimStart();
     if (rest.startsWith('(')) {
-        // Wait — receiver was firstGroup, so look for func params next
         const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*/.exec(rest);
         if (!nameMatch) {
-            // Actually firstGroup might be params and rest is multi-return `(a, b)`
             const retGroup = readBalancedGroup(rest, 0);
             return Boolean(retGroup);
         }
     }
-    // Check if a second `(` exists for method params
     const recvOrParams = parseSignatureParts(joined);
     if (!recvOrParams)
         return false;
@@ -422,60 +458,136 @@ function hasCompleteFuncHeader(lines) {
     }
     return true;
 }
+const IMPORT_LINE_RE = /^(?:([A-Za-z_][A-Za-z0-9_]*|\.)\s+)?"([^"]+)"$/;
 export function parseGnoSourceFile(file, content) {
+    const cacheKey = fastContentKey(file, content);
+    const cached = parsedSourceCache.get(cacheKey);
+    if (cached)
+        return cached;
     const cleanedContent = stripGoBlockComments(content);
     const lines = cleanedContent.split('\n');
     let packageName = '';
     let packageDoc = '';
+    const imports = [];
+    const seenImports = new Set();
     const decls = [];
     let commentBuf = [];
+    let inImportBlock = false;
+    const addImport = (alias, pkg) => {
+        if (!seenImports.has(pkg)) {
+            seenImports.add(pkg);
+            imports.push({
+                alias: alias || undefined,
+                path: pkg,
+                isStdlib: !pkg.startsWith('gno.land/')
+            });
+        }
+    };
     const flushDoc = () => {
+        if (commentBuf.length === 0)
+            return '';
         const doc = commentBuf.join('\n').trim();
         commentBuf = [];
         return doc;
     };
     for (let i = 0; i < lines.length; i += 1) {
         const rawLine = lines[i];
-        const trimmed = rawLine.trim();
-        if (trimmed.startsWith('//')) {
-            commentBuf.push(trimmed.replace(/^\/\/\s?/, ''));
+        if (rawLine.length === 0) {
+            if (commentBuf.length > 0)
+                commentBuf = [];
             continue;
         }
-        if (trimmed === '') {
-            commentBuf = [];
+        if (inImportBlock) {
+            const commentIdx = rawLine.indexOf('//');
+            const stripped = (commentIdx >= 0 ? rawLine.slice(0, commentIdx) : rawLine).trim();
+            if (!stripped)
+                continue;
+            if (stripped === ')' || stripped.startsWith(')')) {
+                inImportBlock = false;
+                continue;
+            }
+            const m = IMPORT_LINE_RE.exec(stripped);
+            if (m)
+                addImport(m[1], m[2]);
             continue;
         }
-        if (!packageName) {
-            const pkgMatch = /^package\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(trimmed);
+        const ch0 = rawLine.charCodeAt(0);
+        // Fast skip for indented lines (body statements, whitespace-only lines)
+        if (ch0 === 9 || ch0 === 32 || ch0 === 125) {
+            if (commentBuf.length > 0) {
+                const trimmed = rawLine.trim();
+                if (trimmed.startsWith('//')) {
+                    commentBuf.push(trimmed.slice(2).trimStart());
+                    continue;
+                }
+                commentBuf = [];
+            }
+            continue;
+        }
+        // `//` comment line at column 0
+        if (ch0 === 47 && rawLine.charCodeAt(1) === 47) {
+            const rest = rawLine.slice(2);
+            commentBuf.push(rest.startsWith(' ') ? rest.slice(1) : rest.trimStart());
+            continue;
+        }
+        // `package `
+        if (!packageName && ch0 === 112 && rawLine.startsWith('package')) {
+            const pkgMatch = /^package\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(rawLine);
             if (pkgMatch) {
                 packageName = pkgMatch[1];
                 packageDoc = flushDoc();
                 continue;
             }
         }
-        // Exported declarations (top-level only: no leading whitespace)
-        if (!/^\s/.test(rawLine)) {
-            if (/^func\b/.test(rawLine)) {
-                const doc = flushDoc();
-                const sigLines = [rawLine];
-                while (!hasCompleteFuncHeader(sigLines) && i + 1 < lines.length && sigLines.length < 30) {
-                    i += 1;
-                    sigLines.push(lines[i]);
+        // `import ` or `import(`
+        if (ch0 === 105 && rawLine.startsWith('import')) {
+            if (commentBuf.length > 0)
+                commentBuf = [];
+            const afterImport = rawLine.slice(6).trim();
+            if (afterImport.startsWith('(')) {
+                const closeParen = afterImport.indexOf(')');
+                if (closeParen !== -1) {
+                    const inlineBody = afterImport.slice(1, closeParen).trim();
+                    const m = IMPORT_LINE_RE.exec(inlineBody);
+                    if (m)
+                        addImport(m[1], m[2]);
                 }
-                const sigLine = normalizeMultiLineSignature(sigLines);
-                const parts = parseSignatureParts(sigLine);
-                if (parts && /^[A-Z]/.test(parts.name)) {
-                    decls.push({
-                        kind: parts.receiver ? 'method' : 'func',
-                        name: parts.name,
-                        receiver: parts.receiver,
-                        signature: sigLine,
-                        doc,
-                        file
-                    });
+                else {
+                    inImportBlock = true;
                 }
                 continue;
             }
+            const commentIdx = afterImport.indexOf('//');
+            const stripped = (commentIdx >= 0 ? afterImport.slice(0, commentIdx) : afterImport).trim();
+            const m = IMPORT_LINE_RE.exec(stripped);
+            if (m)
+                addImport(m[1], m[2]);
+            continue;
+        }
+        // `func`
+        if (ch0 === 102 && /^func\b/.test(rawLine)) {
+            const doc = flushDoc();
+            const sigLines = [rawLine];
+            while (!hasCompleteFuncHeader(sigLines) && i + 1 < lines.length && sigLines.length < 30) {
+                i += 1;
+                sigLines.push(lines[i]);
+            }
+            const sigLine = normalizeMultiLineSignature(sigLines);
+            const parts = parseSignatureParts(sigLine);
+            if (parts && parts.name.charCodeAt(0) >= 65 && parts.name.charCodeAt(0) <= 90) {
+                decls.push({
+                    kind: parts.receiver ? 'method' : 'func',
+                    name: parts.name,
+                    receiver: parts.receiver,
+                    signature: sigLine,
+                    doc,
+                    file
+                });
+            }
+            continue;
+        }
+        // `type`
+        if (ch0 === 116 && rawLine.startsWith('type')) {
             const typeMatch = /^type\s+([A-Z][A-Za-z0-9_]*)\b/.exec(rawLine);
             if (typeMatch) {
                 const doc = flushDoc();
@@ -488,39 +600,48 @@ export function parseGnoSourceFile(file, content) {
                 });
                 continue;
             }
+        }
+        // `const`
+        if (ch0 === 99 && rawLine.startsWith('const')) {
             const constMatch = /^const\s+([A-Z][A-Za-z0-9_]*)\b/.exec(rawLine);
             if (constMatch) {
                 const doc = flushDoc();
                 decls.push({
                     kind: 'const',
                     name: constMatch[1],
-                    signature: trimmed,
-                    doc,
-                    file
-                });
-                continue;
-            }
-            const varMatch = /^var\s+([A-Z][A-Za-z0-9_]*)\b/.exec(rawLine);
-            if (varMatch) {
-                const doc = flushDoc();
-                decls.push({
-                    kind: 'var',
-                    name: varMatch[1],
-                    signature: trimmed,
+                    signature: rawLine.trim(),
                     doc,
                     file
                 });
                 continue;
             }
         }
-        commentBuf = [];
+        // `var`
+        if (ch0 === 118 && rawLine.startsWith('var')) {
+            const varMatch = /^var\s+([A-Z][A-Za-z0-9_]*)\b/.exec(rawLine);
+            if (varMatch) {
+                const doc = flushDoc();
+                decls.push({
+                    kind: 'var',
+                    name: varMatch[1],
+                    signature: rawLine.trim(),
+                    doc,
+                    file
+                });
+                continue;
+            }
+        }
+        if (commentBuf.length > 0)
+            commentBuf = [];
     }
-    return {
+    const result = {
         packageName,
         packageDoc,
-        imports: extractGnoImports(cleanedContent),
+        imports,
         decls
     };
+    parsedSourceCache.set(cacheKey, result, PARSE_CACHE_TTL_MS, content.length);
+    return result;
 }
 export function parseGnomodToml(raw) {
     const text = String(raw ?? '');
@@ -564,8 +685,6 @@ function stripTypedSuffix(token) {
     const trimmed = token.trim();
     if (!trimmed)
         return '';
-    // Find last whitespace at bracket/paren/quote depth 0 so `"hello world" string`,
-    // `([]string{"a", "b"} []string)`, and `(struct{A int}{1} pkg.T)` split accurately.
     let depth = 0;
     let quote = null;
     let lastTopSpace = -1;

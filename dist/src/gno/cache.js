@@ -1,20 +1,40 @@
 /**
- * Bounded LRU+TTL cache with in-flight request coalescing (singleflight)
- * and bounded-concurrency async mapping.
+ * Bounded LRU+TTL+byte-budget cache with in-flight request coalescing (singleflight),
+ * conditional-revalidation metadata, and bounded-concurrency async mapping.
  */
+export function estimateByteSize(value) {
+    if (typeof value === 'string')
+        return Buffer.byteLength(value, 'utf8');
+    if (Buffer.isBuffer(value))
+        return value.length;
+    if (value === null || value === undefined)
+        return 8;
+    try {
+        return Buffer.byteLength(JSON.stringify(value), 'utf8');
+    }
+    catch {
+        return 1024;
+    }
+}
 export class TtlLruCache {
     maxEntries;
+    maxBytes;
     store = new Map();
     inFlight = new Map();
-    constructor(maxEntries = 512) {
+    totalBytes = 0;
+    constructor(maxEntries = 512, maxBytes = 16 * 1024 * 1024) {
         this.maxEntries = maxEntries;
+        this.maxBytes = maxBytes;
+    }
+    evictKey(key, entry) {
+        this.store.delete(key);
+        this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
     }
     get(key) {
         const entry = this.store.get(key);
         if (!entry)
             return undefined;
         if (Date.now() > entry.expiresAt) {
-            this.store.delete(key);
             return undefined;
         }
         // Refresh recency for LRU ordering
@@ -22,45 +42,86 @@ export class TtlLruCache {
         this.store.set(key, entry);
         return entry.value;
     }
-    set(key, value, ttlMs) {
+    /**
+     * Return entry regardless of TTL expiration so callers can perform conditional
+     * HTTP revalidation (If-None-Match / If-Modified-Since) when expired.
+     */
+    getWithMeta(key) {
+        const entry = this.store.get(key);
+        if (!entry)
+            return undefined;
+        const fresh = Date.now() <= entry.expiresAt;
+        if (fresh) {
+            this.store.delete(key);
+            this.store.set(key, entry);
+        }
+        return { value: entry.value, fresh, meta: entry.meta };
+    }
+    touch(key, ttlMs) {
+        const entry = this.store.get(key);
+        if (!entry || ttlMs <= 0)
+            return;
+        entry.expiresAt = Date.now() + ttlMs;
+        this.store.delete(key);
+        this.store.set(key, entry);
+    }
+    set(key, value, ttlMs, bytes = 0, meta) {
         if (ttlMs <= 0 || this.maxEntries <= 0)
             return;
-        if (this.store.has(key)) {
-            this.store.delete(key);
+        const entryBytes = Math.max(0, bytes);
+        if (this.maxBytes > 0 && entryBytes > this.maxBytes) {
+            return;
         }
-        else if (this.store.size >= this.maxEntries) {
+        const existing = this.store.get(key);
+        if (existing) {
+            this.evictKey(key, existing);
+        }
+        while (this.store.size >= this.maxEntries ||
+            (this.maxBytes > 0 && this.totalBytes + entryBytes > this.maxBytes && this.store.size > 0)) {
             const oldestKey = this.store.keys().next().value;
-            if (oldestKey !== undefined) {
-                this.store.delete(oldestKey);
-            }
+            if (oldestKey === undefined)
+                break;
+            const oldest = this.store.get(oldestKey);
+            this.evictKey(oldestKey, oldest);
         }
-        this.store.set(key, { value, expiresAt: Date.now() + ttlMs });
+        this.store.set(key, { value, expiresAt: Date.now() + ttlMs, bytes: entryBytes, meta });
+        this.totalBytes += entryBytes;
     }
     clear() {
         this.store.clear();
         this.inFlight.clear();
+        this.totalBytes = 0;
     }
     get size() {
         return this.store.size;
+    }
+    get bytes() {
+        return this.totalBytes;
     }
     /**
      * Return a cached value if fresh, otherwise coalesce concurrent callers
      * for the same key into a single loader execution.
      */
     async getOrLoad(key, ttlMs, loader, bypassCache = false) {
-        if (!bypassCache && ttlMs > 0) {
-            const cached = this.get(key);
-            if (cached !== undefined)
-                return cached;
+        const inspected = !bypassCache && ttlMs > 0 ? this.getWithMeta(key) : undefined;
+        if (inspected?.fresh) {
+            return inspected.value;
         }
         const existing = this.inFlight.get(key);
         if (existing)
             return existing;
         const promise = (async () => {
             try {
-                const value = await loader();
+                const loaded = await loader(inspected ? { value: inspected.value, meta: inspected.meta } : undefined);
+                const isWrapped = loaded !== null &&
+                    typeof loaded === 'object' &&
+                    'value' in loaded &&
+                    ('bytes' in loaded || 'meta' in loaded);
+                const value = isWrapped ? loaded.value : loaded;
+                const bytes = isWrapped ? (loaded.bytes ?? 0) : 0;
+                const meta = isWrapped ? loaded.meta : undefined;
                 if (ttlMs > 0) {
-                    this.set(key, value, ttlMs);
+                    this.set(key, value, ttlMs, bytes, meta);
                 }
                 return value;
             }

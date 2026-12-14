@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { promisify } from 'node:util';
 import { getConfig } from '../config.js';
-import { backoffWithJitterMs, isTransientError, isTransientHttpStatus, TtlLruCache } from './cache.js';
+import { backoffWithJitterMs, estimateByteSize, isTransientError, isTransientHttpStatus, TtlLruCache } from './cache.js';
 const execFileAsync = promisify(execFile);
 export class IndexerHttpError extends Error {
     status;
@@ -13,7 +13,7 @@ export class IndexerHttpError extends Error {
     }
 }
 const INDEXER_CACHE_TTL_MS = 30_000;
-const indexerCache = new TtlLruCache(512);
+const indexerCache = new TtlLruCache(512, 16 * 1024 * 1024);
 /** Clear cached indexer REST responses (intended for tests and explicit cache resets). */
 export function clearIndexerCache() {
     indexerCache.clear();
@@ -47,17 +47,23 @@ function buildQueryString(params) {
     return qs ? `?${qs}` : '';
 }
 function shouldRetryIndexerError(method, error) {
-    // Only retry idempotent GET requests
     if (method !== 'GET')
         return false;
     if (error instanceof IndexerHttpError)
         return isTransientHttpStatus(error.status);
     return isTransientError(error);
 }
-async function fetchIndexerRaw(baseUrl, path, init = {}, options = {}) {
+async function fetchIndexerRaw(baseUrl, path, init = {}, options = {}, stale) {
     const method = (init.method ?? 'GET').toUpperCase();
     const timeoutMs = options.timeoutMs ?? getConfig().indexerTimeoutMs;
     const maxAttempts = Math.max(1, options.attempts ?? (method === 'GET' ? 3 : 1));
+    const conditionalHeaders = {};
+    if (method === 'GET' && stale?.meta) {
+        if (stale.meta.etag)
+            conditionalHeaders['If-None-Match'] = stale.meta.etag;
+        if (stale.meta.lastModified)
+            conditionalHeaders['If-Modified-Since'] = stale.meta.lastModified;
+    }
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         try {
             const response = await fetch(`${baseUrl}${path}`, {
@@ -65,11 +71,23 @@ async function fetchIndexerRaw(baseUrl, path, init = {}, options = {}) {
                 method,
                 headers: {
                     Accept: options.responseType === 'text' ? 'text/markdown, text/plain' : 'application/json',
+                    'Accept-Encoding': 'br, gzip, deflate',
+                    ...conditionalHeaders,
                     ...(init.body ? { 'Content-Type': 'application/json' } : {}),
                     ...(init.headers ?? {})
                 },
                 signal: AbortSignal.timeout(timeoutMs)
             });
+            if (response.status === 304 && stale) {
+                return {
+                    value: stale.value,
+                    bytes: estimateByteSize(stale.value),
+                    meta: {
+                        etag: response.headers.get('etag') ?? stale.meta?.etag,
+                        lastModified: response.headers.get('last-modified') ?? stale.meta?.lastModified
+                    }
+                };
+            }
             const bodyText = await response.text();
             if (!response.ok) {
                 let detail = bodyText.slice(0, 400);
@@ -83,10 +101,18 @@ async function fetchIndexerRaw(baseUrl, path, init = {}, options = {}) {
                 }
                 throw new IndexerHttpError(response.status, `Indexer API ${response.status} on ${path}: ${detail}`);
             }
-            if (options.responseType === 'text') {
-                return bodyText;
-            }
-            return JSON.parse(bodyText);
+            const meta = response.headers.get('etag') || response.headers.get('last-modified')
+                ? {
+                    etag: response.headers.get('etag') ?? undefined,
+                    lastModified: response.headers.get('last-modified') ?? undefined
+                }
+                : undefined;
+            const value = options.responseType === 'text' ? bodyText : JSON.parse(bodyText);
+            return {
+                value,
+                bytes: Buffer.byteLength(bodyText, 'utf8'),
+                meta
+            };
         }
         catch (error) {
             if (attempt >= maxAttempts || !shouldRetryIndexerError(method, error)) {
@@ -103,9 +129,10 @@ async function requestIndexer(path, init = {}, options = {}) {
     const ttlMs = method === 'GET' ? (options.cacheTtlMs ?? 0) : 0;
     if (ttlMs > 0) {
         const key = `${baseUrl}${path}:${options.responseType ?? 'json'}`;
-        return indexerCache.getOrLoad(key, ttlMs, () => fetchIndexerRaw(baseUrl, path, init, options), Boolean(options.bypassCache));
+        return (await indexerCache.getOrLoad(key, ttlMs, (stale) => fetchIndexerRaw(baseUrl, path, init, options, stale), Boolean(options.bypassCache)));
     }
-    return fetchIndexerRaw(baseUrl, path, init, options);
+    const res = await fetchIndexerRaw(baseUrl, path, init, options);
+    return res.value;
 }
 export async function indexerHealth(options) {
     return requestIndexer('/api/v1/health', {}, options);
@@ -132,6 +159,17 @@ export async function indexerSearchPackages(params = {}, options) {
 }
 export async function indexerPackageContext(pkg, opts = {}, options) {
     const format = opts.format ?? 'json';
+    const baseUrl = resolveIndexerBaseUrl(options?.baseUrl);
+    // Superset cache reuse: if a fresh `files=true` JSON bundle is already cached,
+    // satisfy `files=false` JSON requests immediately with zero network traffic.
+    if (format === 'json' && !opts.files && !options?.bypassCache) {
+        const supersetQs = buildQueryString({ pkg, format: 'json', files: 'true' });
+        const supersetKey = `${baseUrl}/api/v1/packages/context${supersetQs}:json`;
+        const cachedSuperset = indexerCache.get(supersetKey);
+        if (cachedSuperset) {
+            return cachedSuperset;
+        }
+    }
     const qs = buildQueryString({
         pkg,
         format,
@@ -183,7 +221,8 @@ async function requestPackageOrDraft(endpoint, req, format = 'json', options) {
         const qs = buildQueryString({ pkg: req.pkg_path, format });
         return requestIndexer(`${endpoint}${qs}`, {}, {
             ...options,
-            responseType: format === 'md' ? 'text' : 'json'
+            responseType: format === 'md' ? 'text' : 'json',
+            cacheTtlMs: INDEXER_CACHE_TTL_MS
         });
     }
     return requestIndexer(`${endpoint}${format === 'md' ? '?format=md' : ''}`, {

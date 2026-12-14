@@ -4,9 +4,11 @@ import { promisify } from 'node:util';
 import { getConfig } from '../config.js';
 import {
   backoffWithJitterMs,
+  estimateByteSize,
   isTransientError,
   isTransientHttpStatus,
-  TtlLruCache
+  TtlLruCache,
+  type CacheMeta
 } from './cache.js';
 
 const execFileAsync = promisify(execFile);
@@ -29,7 +31,7 @@ export class IndexerHttpError extends Error {
 }
 
 const INDEXER_CACHE_TTL_MS = 30_000;
-const indexerCache = new TtlLruCache(512);
+const indexerCache = new TtlLruCache<unknown>(512, 16 * 1024 * 1024);
 
 /** Clear cached indexer REST responses (intended for tests and explicit cache resets). */
 export function clearIndexerCache(): void {
@@ -268,7 +270,6 @@ function buildQueryString(params: Record<string, string | number | boolean | und
 }
 
 function shouldRetryIndexerError(method: string, error: unknown): boolean {
-  // Only retry idempotent GET requests
   if (method !== 'GET') return false;
   if (error instanceof IndexerHttpError) return isTransientHttpStatus(error.status);
   return isTransientError(error);
@@ -278,11 +279,18 @@ async function fetchIndexerRaw<T>(
   baseUrl: string,
   path: string,
   init: RequestInit = {},
-  options: IndexerOptions & { responseType?: 'json' | 'text' } = {}
-): Promise<T> {
+  options: IndexerOptions & { responseType?: 'json' | 'text' } = {},
+  stale?: { value: T; meta?: CacheMeta }
+): Promise<{ value: T; bytes: number; meta?: CacheMeta }> {
   const method = (init.method ?? 'GET').toUpperCase();
   const timeoutMs = options.timeoutMs ?? getConfig().indexerTimeoutMs;
   const maxAttempts = Math.max(1, options.attempts ?? (method === 'GET' ? 3 : 1));
+
+  const conditionalHeaders: Record<string, string> = {};
+  if (method === 'GET' && stale?.meta) {
+    if (stale.meta.etag) conditionalHeaders['If-None-Match'] = stale.meta.etag;
+    if (stale.meta.lastModified) conditionalHeaders['If-Modified-Since'] = stale.meta.lastModified;
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
@@ -291,11 +299,24 @@ async function fetchIndexerRaw<T>(
         method,
         headers: {
           Accept: options.responseType === 'text' ? 'text/markdown, text/plain' : 'application/json',
+          'Accept-Encoding': 'br, gzip, deflate',
+          ...conditionalHeaders,
           ...(init.body ? { 'Content-Type': 'application/json' } : {}),
           ...(init.headers ?? {})
         },
         signal: AbortSignal.timeout(timeoutMs)
       });
+
+      if (response.status === 304 && stale) {
+        return {
+          value: stale.value,
+          bytes: estimateByteSize(stale.value),
+          meta: {
+            etag: response.headers.get('etag') ?? stale.meta?.etag,
+            lastModified: response.headers.get('last-modified') ?? stale.meta?.lastModified
+          }
+        };
+      }
 
       const bodyText = await response.text();
       if (!response.ok) {
@@ -309,10 +330,20 @@ async function fetchIndexerRaw<T>(
         throw new IndexerHttpError(response.status, `Indexer API ${response.status} on ${path}: ${detail}`);
       }
 
-      if (options.responseType === 'text') {
-        return bodyText as T;
-      }
-      return JSON.parse(bodyText) as T;
+      const meta: CacheMeta | undefined =
+        response.headers.get('etag') || response.headers.get('last-modified')
+          ? {
+              etag: response.headers.get('etag') ?? undefined,
+              lastModified: response.headers.get('last-modified') ?? undefined
+            }
+          : undefined;
+
+      const value = options.responseType === 'text' ? (bodyText as T) : (JSON.parse(bodyText) as T);
+      return {
+        value,
+        bytes: Buffer.byteLength(bodyText, 'utf8'),
+        meta
+      };
     } catch (error) {
       if (attempt >= maxAttempts || !shouldRetryIndexerError(method, error)) {
         throw error;
@@ -335,15 +366,17 @@ async function requestIndexer<T>(
 
   if (ttlMs > 0) {
     const key = `${baseUrl}${path}:${options.responseType ?? 'json'}`;
-    return indexerCache.getOrLoad(
+    return (await indexerCache.getOrLoad(
       key,
       ttlMs,
-      () => fetchIndexerRaw<T>(baseUrl, path, init, options),
+      (stale) =>
+        fetchIndexerRaw<T>(baseUrl, path, init, options, stale as { value: T; meta?: CacheMeta } | undefined),
       Boolean(options.bypassCache)
-    ) as Promise<T>;
+    )) as T;
   }
 
-  return fetchIndexerRaw<T>(baseUrl, path, init, options);
+  const res = await fetchIndexerRaw<T>(baseUrl, path, init, options);
+  return res.value;
 }
 
 export async function indexerHealth(options?: IndexerOptions) {
@@ -386,6 +419,19 @@ export async function indexerPackageContext(
   options?: IndexerOptions
 ): Promise<IndexerContextBundle | string> {
   const format = opts.format ?? 'json';
+  const baseUrl = resolveIndexerBaseUrl(options?.baseUrl);
+
+  // Superset cache reuse: if a fresh `files=true` JSON bundle is already cached,
+  // satisfy `files=false` JSON requests immediately with zero network traffic.
+  if (format === 'json' && !opts.files && !options?.bypassCache) {
+    const supersetQs = buildQueryString({ pkg, format: 'json', files: 'true' });
+    const supersetKey = `${baseUrl}/api/v1/packages/context${supersetQs}:json`;
+    const cachedSuperset = indexerCache.get(supersetKey) as IndexerContextBundle | undefined;
+    if (cachedSuperset) {
+      return cachedSuperset;
+    }
+  }
+
   const qs = buildQueryString({
     pkg,
     format,
@@ -469,7 +515,8 @@ async function requestPackageOrDraft<T>(
     const qs = buildQueryString({ pkg: req.pkg_path, format });
     return requestIndexer(`${endpoint}${qs}`, {}, {
       ...options,
-      responseType: format === 'md' ? 'text' : 'json'
+      responseType: format === 'md' ? 'text' : 'json',
+      cacheTtlMs: INDEXER_CACHE_TTL_MS
     });
   }
   return requestIndexer(`${endpoint}${format === 'md' ? '?format=md' : ''}`, {

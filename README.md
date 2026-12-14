@@ -45,7 +45,7 @@ npm test
 | Variable | Description | Default |
 | --- | --- | --- |
 | `GNO_CHAIN_ID` | Default chain ID (`gnoland-1` or `onyx-1`) | `gnoland-1` |
-| `GOOSEYARD_CATALOG_PATH` | Optional path override for `api/catalog_data.json` | Auto-detected |
+| `GOOSEYARD_CATALOG_PATH` | Optional path override for `api/catalog.pack` (or `.json`) | Auto-detected |
 | `GNO_INDEXER_URL` | `gooseyard serve` REST base URL (set `""` to disable) | `http://127.0.0.1:1111` |
 | `GNO_INDEXER_BIN` | Optional override for `gooseyard` binary | Auto-discovered (`PATH`, sibling `Indexer/`, `~/.local/bin`) |
 | `GNO_INDEXER_DB` | Optional override for `gno-index.db` SQLite index | Auto-discovered (relative to binary, sibling `Indexer/data/`, XDG data) |
@@ -53,7 +53,7 @@ npm test
 
 ### Claude Desktop / MCP Client Config
 
-- Project-scoped clients (`.mcp.json`) work automatically via [`.mcp.json`](.mcp.json) (`node dist/src/index.js` + `bash scripts/gno-indexer.sh mcp`), which auto-discovers `gooseyard`, `gno-index.db`, and `api/catalog_data.json`.
+- Project-scoped clients (`.mcp.json`) work automatically via [`.mcp.json`](.mcp.json) (`node dist/src/index.js` + `bash scripts/gno-indexer.sh mcp`), which auto-discovers `gooseyard`, `gno-index.db`, and `api/catalog.pack`.
 - For global clients like Claude Desktop or Antigravity, generate a config with your machine's resolved paths:
 
 ```bash
@@ -85,7 +85,7 @@ npm run indexer:testgen -- --dir ./path/to/contract --format unit
 ### Discovery
 
 - **`gno_chain_overview`** — Indexed Mainnet Gno overview (package, realm, function, deployer, and MsgCall counts plus top deployers) and curated catalog counts.
-- **`gno_discover_contracts`** — Search `/p/` packages and `/r/` realms across the `gooseyard` Mainnet indexer merged with curated metadata (`purpose`, `signatures`, `dependencies`, cross-chain paths) from [api/catalog_data.json](api/catalog_data.json).
+- **`gno_discover_contracts`** — Search `/p/` packages and `/r/` realms across the `gooseyard` Mainnet indexer merged with curated metadata (`purpose`, `signatures`, `dependencies`, cross-chain paths) from [api/catalog.pack](api/catalog.pack) (run `npm run catalog:unpack` to expand to raw JSON).
 - **`cosmicbull_search_assets`** / **`cosmicbull_get_asset`** — Search and inspect the curated Cosmic Bull catalog with cross-chain compatibility checks.
 
 ### Developer Reuse & Composition

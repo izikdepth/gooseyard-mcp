@@ -82,7 +82,8 @@ const pkgSchema = z.object({
 const sourceSchema = z.object({
   pkgPath: z.string().trim().min(1),
   network: networkSchema,
-  file: z.string().trim().optional()
+  file: z.string().trim().optional(),
+  includeTests: z.boolean().default(true)
 });
 
 const depTreeSchema = z.object({
@@ -164,20 +165,21 @@ const indexerVerifySchema = z.object({
   run_gno_test: z.boolean().default(true)
 });
 
+const PRETTY_JSON = /^(1|true)$/i.test(process.env.MCP_PRETTY_JSON ?? '');
+const INCLUDE_STRUCTURED = /^(1|true)$/i.test(process.env.MCP_STRUCTURED_CONTENT ?? '');
+
 function buildTextResult(payload: unknown): { content: Array<{ type: 'text'; text: string }>; structuredContent?: unknown } {
   if (typeof payload === 'string') {
     return { content: [{ type: 'text', text: payload }] };
   }
-  return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-    structuredContent: payload
-  };
+  const text = PRETTY_JSON ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
+  return INCLUDE_STRUCTURED ? { content: [{ type: 'text', text }], structuredContent: payload } : { content: [{ type: 'text', text }] };
 }
 
 function searchCosmicBullAssets(args: z.infer<typeof catalogSearchSchema>) {
   const matches = searchCatalogAssets(args);
   const incompatible =
-    args.network !== 'all'
+    args.network !== 'all' && matches.length === 0
       ? searchCatalogAssets({ ...args, network: 'all', limit: 10 })
           .filter((asset) => asset.network !== args.network && !(args.network in asset.network_paths))
           .slice(0, 3)
@@ -207,7 +209,6 @@ function searchCosmicBullAssets(args: z.infer<typeof catalogSearchSchema>) {
       purpose: asset.purpose,
       dependencies: asset.dependencies,
       signatures: asset.signatures,
-      limitations: asset.limitations,
       source_url: asset.source_url,
       compatible_on_network: asset.compatible_on_network
     }))
@@ -353,7 +354,8 @@ const CORE_TOOLS = [
       properties: {
         pkgPath: { type: 'string', description: 'Full gno.land/p/... or gno.land/r/... path' },
         network: { type: 'string', enum: ['onyx-1', 'gnoland-1'] },
-        file: { type: 'string', description: 'Optional specific file name inside the package' }
+        file: { type: 'string', description: 'Optional specific file name inside the package' },
+        includeTests: { type: 'boolean', description: 'Include *_test.gno and *_filetest.gno files (default: true; set false to save tokens)' }
       },
       required: ['pkgPath']
     }
@@ -596,7 +598,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
       case 'gno_read_source': {
         const parsed = sourceSchema.parse(rawArgs);
-        return buildTextResult(await readSource(parsed.pkgPath, parsed.network, parsed.file));
+        return buildTextResult(await readSource(parsed.pkgPath, parsed.network, parsed.file, { includeTests: parsed.includeTests }));
       }
       case 'gno_package_meta': {
         const parsed = pkgSchema.parse(rawArgs);
@@ -741,7 +743,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         {
           uri,
           mimeType: 'application/json',
-          text: JSON.stringify(summary, null, 2)
+          text: JSON.stringify(summary)
         }
       ]
     };
